@@ -1079,7 +1079,7 @@ func TestPlacementRightAfterSliceStop(t *testing.T) {
 		defer cancel()
 		unit, err := p.start(ctx, ns, id, "slice stop test", []int{pid})
 		if err != nil {
-			if strings.Contains(err.Error(), "destructive") {
+			if dbusErrName(err, "org.freedesktop.systemd1.TransactionIsDestructive") {
 				failed++
 			}
 			return scopeRef{}
@@ -1091,6 +1091,7 @@ func TestPlacementRightAfterSliceStop(t *testing.T) {
 	for i := 1; i < rounds; i++ {
 		next := start()
 		p.end(ref)
+		_ = cmd.Process.Kill() // a placement that timed out left it outside any scope
 		_ = cmd.Wait()
 		ref = placeOne(next.Process.Pid, "x"+strconv.Itoa(i%2))
 		cmd = next
