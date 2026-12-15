@@ -311,12 +311,6 @@ func (s *Server) keptExit(ns, id string) (exitRecord, bool) {
 	return rec, ok
 }
 
-// keptExitTail is keptExit for the raw plane, which wants only the output.
-func (s *Server) keptExitTail(ns, id string) ([]byte, bool) {
-	rec, ok := s.keptExit(ns, id)
-	return rec.tail, ok
-}
-
 // addSession registers sess and returns the session now mapped to its id. If a
 // live session already holds the id (a concurrent create with the same
 // requested_id raced us), it is NOT overwritten and that existing session is

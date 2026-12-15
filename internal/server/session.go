@@ -163,11 +163,7 @@ func (s *session) onExit(exitCode int) {
 		// The read loop has ended, so the ring holds every byte the program
 		// wrote. Copied: a slice of the snapshot would pin the whole ring.
 		s.core.Locked(func(lc ptysession.LockedSession) {
-			snap := lc.Snapshot()
-			if len(snap) > exitTailBytes {
-				snap = snap[len(snap)-exitTailBytes:]
-			}
-			tail = append([]byte(nil), snap...)
+			tail = exitTail(lc.Snapshot())
 		})
 	}
 	s.srv.finishSession(s, exitCode, keep, tail)
@@ -398,3 +394,12 @@ func (s *session) kill() {
 }
 
 func newID() string { return uuid.NewString() }
+
+// exitTail returns the last exitTailBytes of snap as a copy of its own: a
+// sub-slice would pin the whole snapshot for as long as the exit is kept.
+func exitTail(snap []byte) []byte {
+	if len(snap) > exitTailBytes {
+		snap = snap[len(snap)-exitTailBytes:]
+	}
+	return append([]byte(nil), snap...)
+}

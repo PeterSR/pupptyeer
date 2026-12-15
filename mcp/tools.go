@@ -25,19 +25,32 @@ func cursorVis(visible bool) string {
 // screenError turns a failed capture into the tool result. A session that is
 // not found may be one whose program exited a moment ago and is still kept, so
 // ask the daemon: an exit is reported with the code and what the program last
-// wrote, which is the screen a short program leaves behind.
-func screenError(c *client.Client, session, ns string, capErr error) *mcp.CallToolResult {
+// wrote, which is the screen a short program leaves behind. The question goes
+// over a short-lived connection of its own: an attach on the shared one leaves
+// scrollback_end and exit events in a channel nothing reads, which wedges it.
+func screenError(d *daemonDialer, session, ns string, capErr error) *mcp.CallToolResult {
 	if strings.Contains(capErr.Error(), "session not found") {
-		err := c.AttachWith(session, 0, 0, client.WithoutOutput(), client.WithAttachNamespace(ns))
-		var ex *client.ExitedError
-		if errors.As(err, &ex) {
+		if ex := probeExited(d.sock, session, ns); ex != nil {
 			return mcp.NewToolResultText(fmt.Sprintf("program exited with code %d\n--\n%s", ex.ExitCode, ex.Output))
-		}
-		if err == nil {
-			_ = c.Detach(session, ns)
 		}
 	}
 	return mcp.NewToolResultErrorf("%v", capErr)
+}
+
+// probeExited attaches without output on a connection of its own, closed on
+// return, and reports the exit of a session that has one kept.
+func probeExited(sock, session, ns string) *client.ExitedError {
+	pc, err := client.Dial(sock)
+	if err != nil {
+		return nil
+	}
+	defer pc.Close()
+	err = pc.AttachWith(session, 0, 0, client.WithoutOutput(), client.WithAttachNamespace(ns))
+	var ex *client.ExitedError
+	if errors.As(err, &ex) {
+		return ex
+	}
+	return nil
 }
 
 // buildServer wires the daemon's verbs as MCP tools. Each tool dials the
@@ -195,20 +208,20 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 			if format == "png" {
 				data, err := c.CaptureScreenPNG(session, opts...)
 				if err != nil {
-					return screenError(c, session, r.GetString("namespace", ""), err), nil
+					return screenError(d, session, r.GetString("namespace", ""), err), nil
 				}
 				return mcp.NewToolResultImage("rendered screen", base64.StdEncoding.EncodeToString(data), "image/png"), nil
 			}
 			if !r.GetBool("render", true) {
 				data, err := c.CapturePane(session, opts...)
 				if err != nil {
-					return screenError(c, session, r.GetString("namespace", ""), err), nil
+					return screenError(d, session, r.GetString("namespace", ""), err), nil
 				}
 				return mcp.NewToolResultText(string(data)), nil
 			}
 			scr, err := c.CaptureScreen(session, opts...)
 			if err != nil {
-				return screenError(c, session, r.GetString("namespace", ""), err), nil
+				return screenError(d, session, r.GetString("namespace", ""), err), nil
 			}
 			out := strings.Join(scr.Lines, "\n")
 			alt := ""

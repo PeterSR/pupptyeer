@@ -2,6 +2,7 @@ package server
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ func RawSocketPath(ndjsonSocket string) string { return ndjsonSocket + ".raw" }
 //
 //	client → "<session-id>\n"
 //	server → "OK\n"            then: raw scrollback replay, then live PTY bytes
+//	      or  "EXITED <code>\n" then: the kept output tail, then EOF (exited session)
 //	      or  "ERR <message>\n" then: close
 //
 // After OK the stream is bidirectional and unframed: bytes the client writes go
@@ -215,10 +217,10 @@ func (s *Server) handleRawConn(nc net.Conn) {
 		sid = strings.TrimSpace(sid[tab+1:])
 	}
 	sess := s.getSession(ns, sid)
-	var tail []byte
+	var rec exitRecord
 	if sess == nil {
 		var kept bool
-		if tail, kept = s.keptExitTail(ns, sid); !kept {
+		if rec, kept = s.keptExit(ns, sid); !kept {
 			_, _ = nc.Write([]byte("ERR session not found\n"))
 			_ = nc.Close()
 			return
@@ -226,7 +228,13 @@ func (s *Server) handleRawConn(nc net.Conn) {
 	}
 	// Handshake bytes get a deadline like everything else the daemon writes.
 	_ = nc.SetWriteDeadline(time.Now().Add(rawDrainTimeout))
-	if _, err := nc.Write([]byte("OK\n")); err != nil {
+	// A distinct status for an exited session: a client that requires "OK"
+	// fails instead of treating the tail plus EOF as a live stream to redial.
+	status := "OK\n"
+	if sess == nil {
+		status = fmt.Sprintf("EXITED %d\n", rec.code)
+	}
+	if _, err := nc.Write([]byte(status)); err != nil {
 		_ = nc.Close()
 		return
 	}
@@ -237,8 +245,8 @@ func (s *Server) handleRawConn(nc net.Conn) {
 	if sess == nil {
 		// The program exited and left the registry: what a client that
 		// connected just before the exit would have got, the tail, then EOF.
-		if len(tail) > 0 {
-			rc.enqueue(tail)
+		if len(rec.tail) > 0 {
+			rc.enqueue(rec.tail)
 		}
 		rc.finish()
 	} else {

@@ -12,9 +12,12 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Version is the released version of this client, kept in step with the
@@ -418,6 +421,11 @@ func (c *Client) WritePane(session string, data []byte, ns ...string) error {
 // the returned conn; write raw input bytes to it. Closing it detaches (it does
 // NOT kill the session); EOF means the session ended.
 //
+// A session whose program has already exited (and whose exit the daemon still
+// keeps) answers "EXITED <code>" instead of "OK", then its output tail (up to
+// 64 KiB) and EOF. AttachRaw reads that tail and returns a nil conn and
+// *ExitedError, the same error Attach returns, with the code and the tail.
+//
 // This is an optional fast path, deliberately outside the core NDJSON wire
 // protocol and the client parity matrix (see PROTOCOL.md). It carries no
 // framing, so it streams a single session with no exit code or scrollback
@@ -441,7 +449,23 @@ func (c *Client) AttachRaw(session string, ns ...string) (net.Conn, error) {
 		_ = nc.Close()
 		return nil, err
 	}
-	if s := strings.TrimSpace(status); s != "OK" {
+	s := strings.TrimSpace(status)
+	if code, ok := strings.CutPrefix(s, "EXITED "); ok {
+		defer nc.Close()
+		n, perr := strconv.Atoi(code)
+		if perr != nil {
+			return nil, fmt.Errorf("raw attach: %s", s)
+		}
+		// The tail is bounded and followed by EOF; the deadline covers a
+		// daemon that stalls.
+		_ = nc.SetReadDeadline(time.Now().Add(rawTailTimeout))
+		out, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return nil, fmt.Errorf("raw attach: reading the exit tail: %w", rerr)
+		}
+		return nil, &ExitedError{Session: session, ExitCode: n, Output: out}
+	}
+	if s != "OK" {
 		_ = nc.Close()
 		return nil, fmt.Errorf("raw attach: %s", s)
 	}
@@ -449,6 +473,9 @@ func (c *Client) AttachRaw(session string, ns ...string) (net.Conn, error) {
 	// preserved; writes go straight to the socket.
 	return &rawConn{Conn: nc, r: r}, nil
 }
+
+// rawTailTimeout bounds reading the exit tail of an exited session.
+const rawTailTimeout = 5 * time.Second
 
 // rawConn is the net.Conn returned by AttachRaw. It reads through a buffered
 // reader (to keep bytes read past the handshake) and writes to the raw socket.

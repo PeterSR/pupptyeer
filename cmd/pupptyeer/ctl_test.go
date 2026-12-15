@@ -301,3 +301,19 @@ func TestReportExitedPrintsTail(t *testing.T) {
 		t.Fatalf("stdout %q, stderr %q", gotOut, gotErr)
 	}
 }
+
+// Output that does not end its line gets a line break before the exit line.
+func TestReportExitedBreaksUnterminatedTail(t *testing.T) {
+	errR, errW, _ := os.Pipe()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	devnull, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	os.Stdout, os.Stderr = devnull, errW
+	_ = reportExited(&client.ExitedError{Session: "s", ExitCode: 3, Output: []byte("prompt> ")})
+	os.Stdout, os.Stderr = oldOut, oldErr
+	errW.Close()
+	devnull.Close()
+	gotErr, _ := io.ReadAll(errR)
+	if string(gotErr) != "\r\n[session exited: code 3]\n" {
+		t.Fatalf("stderr %q", gotErr)
+	}
+}

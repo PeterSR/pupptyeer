@@ -192,7 +192,7 @@ func TestExitedSessionTailOverRawAndAttach(t *testing.T) {
 	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
 
 	nc, line := rawHandshake(t, sock, id)
-	if line != "OK\n" {
+	if line != "EXITED 3\n" {
 		t.Fatalf("handshake = %q", line)
 	}
 	got, err := readAllWithin(t, nc, 5*time.Second)
@@ -213,7 +213,7 @@ func TestExitedSessionWithoutOutputHasEmptyTail(t *testing.T) {
 	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
 	nc, line := rawHandshake(t, sock, id)
 	got, err := readAllWithin(t, nc, 5*time.Second)
-	if line != "OK\n" || err != nil || len(got) != 0 {
+	if line != "EXITED 0\n" || err != nil || len(got) != 0 {
 		t.Fatalf("handshake %q, tail %q, %v", line, got, err)
 	}
 }
@@ -248,6 +248,9 @@ func TestExitTailCappedAndCopied(t *testing.T) {
 	}
 	if len(rec.tail) != exitTailBytes {
 		t.Fatalf("tail is %d bytes, want the cap %d", len(rec.tail), exitTailBytes)
+	}
+	if cap(rec.tail) != len(rec.tail) {
+		t.Fatalf("tail has capacity %d for %d bytes: it is a sub-slice of a larger snapshot", cap(rec.tail), len(rec.tail))
 	}
 	if cap(rec.tail) >= ringSize {
 		t.Fatalf("tail has capacity %d: it pins the scrollback ring (%d)", cap(rec.tail), ringSize)
@@ -285,8 +288,20 @@ func TestRawClientGetsBurstAndEOFAtExit(t *testing.T) {
 	if line != "OK\n" {
 		t.Fatalf("handshake %q", line)
 	}
+	// Read from the start: the burst overflows the queue of a client that
+	// waits for the exit first, and the daemon then drops it.
+	type res struct {
+		b   []byte
+		err error
+	}
+	done := make(chan res, 1)
+	go func() {
+		b, err := readAllWithin(t, nc, 10*time.Second)
+		done <- res{b, err}
+	}()
 	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
-	got, err := readAllWithin(t, nc, 5*time.Second)
+	r := <-done
+	got, err := r.b, r.err
 	if err != nil || !bytes.HasSuffix(got, []byte("3000\r\n")) {
 		t.Fatalf("got %d bytes, err %v", len(got), err)
 	}
@@ -308,5 +323,77 @@ func TestRawCleanEOFWithPipelinedInput(t *testing.T) {
 	}
 	if err != nil || !bytes.Contains(got, []byte("byebye")) {
 		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// A client that half-closes its write side right after the handshake to an
+// exited session still gets the whole tail: only a live session's raw client
+// is detached by its input ending.
+func TestRawHalfCloseAfterHandshakeStillGetsExitedTail(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	id, err := c.NewSession("sh", []string{"-c", "seq 1 20000; exit 4"}, "", nil, 80, 24, client.WithRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	nc, line := rawHandshake(t, sock, id)
+	if line != "EXITED 4\n" {
+		t.Fatalf("handshake %q", line)
+	}
+	if err := nc.(*net.UnixConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAllWithin(t, nc, 5*time.Second)
+	rec, _ := srv.keptExit("default", id)
+	if err != nil || !bytes.Equal(got, rec.tail) || len(got) != exitTailBytes {
+		t.Fatalf("got %d bytes, err %v; want the full %d byte tail", len(got), err, exitTailBytes)
+	}
+}
+
+// The Go client turns the EXITED status into the error Attach returns.
+func TestAttachRawOnExitedSession(t *testing.T) {
+	srv, _, c := rawTestServer(t)
+	id, _ := c.NewSession("sh", []string{"-c", "printf 'rawtail\\n'; exit 5"}, "", nil, 80, 24)
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	nc, err := c.AttachRaw(id)
+	var ex *client.ExitedError
+	if nc != nil || !errors.As(err, &ex) || ex.ExitCode != 5 || string(ex.Output) != "rawtail\r\n" {
+		t.Fatalf("AttachRaw = %v, %v, %+v", nc, err, ex)
+	}
+}
+
+// The tail owns its memory: changing the snapshot afterwards leaves it alone,
+// so it cannot be a sub-slice that keeps the whole snapshot alive.
+func TestExitTailIsIndependentOfSnapshot(t *testing.T) {
+	snap := bytes.Repeat([]byte("x"), 2*exitTailBytes)
+	tail := exitTail(snap)
+	if len(tail) != exitTailBytes || cap(tail) != len(tail) {
+		t.Fatalf("len %d cap %d", len(tail), cap(tail))
+	}
+	for i := range snap {
+		snap[i] = 'y'
+	}
+	if tail[0] != 'x' || tail[len(tail)-1] != 'x' {
+		t.Fatal("the tail shares memory with the snapshot")
+	}
+}
+
+// inputEnded on a finished session's connection must not discard what is
+// still being written: with a tiny socket buffer the writer is blocked on the
+// tail when the client's half-close is noticed.
+func TestRawInputEndedKeepsBlockedTailForFinishedSession(t *testing.T) {
+	sc, cc := unixPair(t)
+	_ = sc.(*net.UnixConn).SetWriteBuffer(2048)
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	go rc.writeLoop()
+	tail := bytes.Repeat([]byte("t"), exitTailBytes)
+	rc.enqueue(tail)
+	rc.finish()
+	time.Sleep(100 * time.Millisecond) // the writer is now blocked mid-tail
+	rc.inputEnded()
+	got, err := readAllWithin(t, cc, 5*time.Second)
+	if err != nil || !bytes.Equal(got, tail) {
+		t.Fatalf("got %d bytes, err %v; want the whole %d byte tail", len(got), err, len(tail))
 	}
 }
