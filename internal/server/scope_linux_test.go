@@ -1071,27 +1071,36 @@ func TestPlacementRightAfterSliceStop(t *testing.T) {
 		}
 		return cmd
 	}
+	// Only the collision counts: under load a placement can also fail by
+	// running out of time, which says nothing about the stop being waited for.
 	failed := 0
-	cmd := start()
-	ref := p.place(cmd.Process.Pid, ns, "x0", "sleep", "", make(chan struct{}), nil)
-	if ref.unit == "" {
-		failed++
+	placeOne := func(pid int, id string) scopeRef {
+		ctx, cancel := context.WithTimeout(context.Background(), scopeCallTimeout)
+		defer cancel()
+		unit, err := p.start(ctx, ns, id, "slice stop test", []int{pid})
+		if err != nil {
+			if dbusErrName(err, "org.freedesktop.systemd1.TransactionIsDestructive") {
+				failed++
+			}
+			return scopeRef{}
+		}
+		return p.identify(ctx, unit, ns)
 	}
+	cmd := start()
+	ref := placeOne(cmd.Process.Pid, "x0")
 	for i := 1; i < rounds; i++ {
 		next := start()
 		p.end(ref)
+		_ = cmd.Process.Kill() // a placement that timed out left it outside any scope
 		_ = cmd.Wait()
-		ref = p.place(next.Process.Pid, ns, "x"+strconv.Itoa(i%2), "sleep", "", make(chan struct{}), nil)
-		if ref.unit == "" {
-			failed++
-		}
+		ref = placeOne(next.Process.Pid, "x"+strconv.Itoa(i%2))
 		cmd = next
 	}
 	p.end(ref)
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
 	if failed > 0 {
-		t.Fatalf("%d of %d placements right after a slice stop failed", failed, rounds)
+		t.Fatalf("%d of %d placements right after a slice stop collided with its stop job", failed, rounds)
 	}
 }
 

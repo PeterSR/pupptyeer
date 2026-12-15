@@ -536,7 +536,7 @@ func (c *conn) handleNewSession(m protocol.Message) {
 				c.sendError(m.ID, ns, m.RequestedID, "session id already exists")
 				return
 			}
-			c.send(protocol.Message{Type: protocol.TypeOK, ID: m.ID, Namespace: ns, Session: existing.id})
+			c.send(protocol.Message{Type: protocol.TypeOK, ID: m.ID, Namespace: ns, Session: existing.id, Pid: existing.core.Pid()})
 			return
 		}
 	}
@@ -571,11 +571,11 @@ func (c *conn) handleNewSession(m protocol.Message) {
 		}
 		s = winner
 	}
-	c.send(protocol.Message{Type: protocol.TypeOK, ID: m.ID, Namespace: s.namespace, Session: s.id})
+	c.send(protocol.Message{Type: protocol.TypeOK, ID: m.ID, Namespace: s.namespace, Session: s.id, Pid: s.core.Pid()})
 }
 
 func (c *conn) handleAttach(m protocol.Message) {
-	if s := c.srv.getSession(m.Namespace, m.Session); s != nil && s.attach(c, m.ID, m.Cols, m.Rows) {
+	if s := c.srv.getSession(m.Namespace, m.Session); s != nil && s.attach(c, m.ID, m.Cols, m.Rows, m.Output == nil || *m.Output) {
 		return
 	}
 	// Not registered, or exited between the lookup and the attach.

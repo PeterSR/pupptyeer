@@ -178,6 +178,61 @@ old.close();
 oldSrv.close();
 fs.rmSync(oldDir, { recursive: true, force: true });
 
+// child pid
+const refP = await c.createSession({ command: "cat", cols: 80, rows: 24 });
+if (!(refP.pid > 0)) fail(`create pid = ${refP.pid}, want > 0`);
+const listedP = (await c.listSessions()).find((s) => s.id === refP.id);
+if (!listedP || listedP.pid !== refP.pid) fail(`listed pid ${listedP && listedP.pid}, create pid ${refP.pid}`);
+const again2 = await c.createSession({ command: "cat", requestedId: refP.id, getOrCreate: true });
+if (again2.id !== refP.id || again2.pid !== refP.pid) fail(`get_or_create pid ${again2.pid}, want ${refP.pid}`);
+await c.kill(refP.id);
+
+// attach without output
+const idq = await c.newSession({ command: "cat", cols: 80, rows: 24 });
+const w = await PupptyeerClient.connect(sock);
+let wacc = "";
+w.onOutput(idq, (buf) => { wacc += buf.toString(); });
+await w.attach(idq, { cols: 80, rows: 24 });
+w.writePane(idq, marker + "-1\n");
+deadline = Date.now() + 3000;
+while (Date.now() < deadline && !wacc.includes(marker + "-1")) await sleep(40);
+if (!wacc.includes(marker + "-1")) fail("w did not hear the first marker");
+const v = await PupptyeerClient.connect(sock);
+const vTypes = {};
+let vExit = -1;
+v.onEvent((m) => {
+  vTypes[m.type] = (vTypes[m.type] || 0) + 1;
+  if (m.type === "exit") vExit = m.exit_code;
+});
+const waitV = async (type, ms) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end && !vTypes[type]) await sleep(20);
+  return !!vTypes[type];
+};
+await v.attach(idq, { cols: 40, rows: 10, output: false });
+if (!(await waitV("scrollback_end", 3000))) fail("v got no scrollback_end");
+w.writePane(idq, marker + "-2\n");
+deadline = Date.now() + 3000;
+while (Date.now() < deadline && !wacc.includes(marker + "-2")) await sleep(40);
+if (!wacc.includes(marker + "-2")) fail("w did not hear the second marker");
+await sleep(300);
+if (vTypes.output) fail(`output-less attach received ${vTypes.output} output frames`);
+const listedQ = (await c.listSessions()).find((s) => s.id === idq);
+if (!listedQ || listedQ.attached !== 2) fail(`attached = ${listedQ && listedQ.attached}, want 2`);
+let scrQ = await c.captureScreen(idq, { settleMs: 200, timeoutMs: 2000 });
+if (scrQ.cols !== 40 || scrQ.rows !== 10) fail(`capture after output-less attach ${scrQ.cols}x${scrQ.rows}, want 40x10`);
+v.resize(idq, 30, 8);
+await sleep(200);
+scrQ = await c.captureScreen(idq, { settleMs: 200, timeoutMs: 2000 });
+if (scrQ.cols !== 30 || scrQ.rows !== 8) fail(`capture after output-less resize ${scrQ.cols}x${scrQ.rows}, want 30x8`);
+const ide = await c.newSession({ command: "sh", args: ["-c", "sleep 1; exit 3"], cols: 80, rows: 24 });
+await v.attach(ide, { output: false });
+if (!(await waitV("session_closed", 5000))) fail("output-less attach did not hear session_closed");
+if (vExit !== 3) fail(`output-less attach heard exit ${vExit}, want 3`);
+await c.kill(idq);
+v.close();
+w.close();
+
 c.close();
 b.close();
 console.log("OK ts");

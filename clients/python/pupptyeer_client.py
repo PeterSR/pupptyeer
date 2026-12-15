@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # Released version of this client, kept in step with the pupptyeer project
 # release (see PROTOCOL.md / git tags).
-__version__ = "0.10.3"
+__version__ = "0.11.0"
 
 import base64
 import json
@@ -42,6 +42,14 @@ def default_socket_path() -> str:
     uid = str(os.getuid()) if hasattr(os, "getuid") else "shared"
     import tempfile
     return os.path.join(tempfile.gettempdir(), "pupptyeer-" + uid, "daemon.sock")
+
+
+@dataclass
+class SessionRef:
+    """What create_session returns: the session id and the child's process id
+    (0 when the daemon reports none)."""
+    id: str
+    pid: int
 
 
 @dataclass
@@ -226,6 +234,14 @@ class PupptyeerClient:
                     cols: int = 80, rows: int = 24, raw: bool = False,
                     requested_id: str = "", get_or_create: bool = False,
                     namespace: Optional[str] = None) -> str:
+        return self.create_session(command, args, cwd, env, cols, rows, raw,
+                                   requested_id, get_or_create, namespace).id
+
+    def create_session(self, command: str, args=None, cwd: str = "", env=None,
+                       cols: int = 80, rows: int = 24, raw: bool = False,
+                       requested_id: str = "", get_or_create: bool = False,
+                       namespace: Optional[str] = None) -> SessionRef:
+        """new_session returning a SessionRef (session id and child pid)."""
         # raw=True creates a session with no terminal emulator on the daemon
         # (lower CPU/latency); rendered capture (capture_screen) is then
         # unavailable, raw capture_pane still works.
@@ -239,7 +255,7 @@ class PupptyeerClient:
                          "cols": cols, "rows": rows, "raw": raw,
                          "requested_id": requested_id,
                          "get_or_create": get_or_create})
-        return r.get("session", "")
+        return SessionRef(r.get("session", ""), r.get("pid", 0))
 
     def ensure_session(self, session_id: str, command: str, args=None,
                        cwd: str = "", env=None, cols: int = 80, rows: int = 24,
@@ -266,10 +282,14 @@ class PupptyeerClient:
         return self._call(msg).get("sessions") or []
 
     def attach(self, session: str, cols: int = 0, rows: int = 0,
-               namespace: Optional[str] = None) -> None:
+               namespace: Optional[str] = None, output: bool = True) -> None:
+        # output=False attaches without output: this connection still counts as
+        # attached, votes on the size and hears exit and session_closed, but
+        # gets no scrollback replay and no output frames.
         try:
             self._call({"type": "attach", "namespace": self._ns(namespace),
-                        "session": session, "cols": cols, "rows": rows})
+                        "session": session, "cols": cols, "rows": rows,
+                        "output": output})
         except _ReplyError as e:
             if e.reply.get("exit_code") is not None:
                 raise SessionExited(session, e.reply["exit_code"]) from None

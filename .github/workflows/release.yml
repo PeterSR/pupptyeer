@@ -124,6 +124,7 @@ jobs:
   # Its own trusted publisher (PyPI publishers are per-project) for the
   # `pupptyeer` project; gated on the same PUBLISH_PYPI variable.
   publish-pypi-umbrella:
+    needs: publish-pypi-client
     if: vars.PUBLISH_PYPI == '1'
     runs-on: ubuntu-latest
     permissions:

@@ -30,6 +30,7 @@ export interface Message {
   exit_code?: number;
   message?: string;
   sessions?: SessionInfo[];
+  pid?: number;
   [key: string]: unknown;
 }
 
@@ -47,6 +48,8 @@ export interface SessionInfo {
   last_activity: string;
   attached: number;
   alive: boolean;
+  /** The child's process id; absent when the daemon reports none. */
+  pid?: number;
 }
 
 export interface NewSessionOptions {
@@ -104,6 +107,8 @@ export interface ListOptions {
 export interface AttachOptions {
   cols?: number;
   rows?: number;
+  /** false attaches without output: still attached, votes on size, hears exit and session_closed, but gets no scrollback or output frames. Default true. */
+  output?: boolean;
   /** Namespace override (default: the connection's). */
   namespace?: string;
 }
@@ -115,6 +120,12 @@ export interface CaptureOptions {
   timeoutMs?: number;
   /** Namespace override (default: the connection's). */
   namespace?: string;
+}
+
+/** What createSession resolves to: the session id and the child's process id (0 when the daemon reports none). */
+export interface SessionRef {
+  id: string;
+  pid: number;
 }
 
 /** Cursor position in a rendered capture; 0-based, col may equal cols. */
@@ -171,6 +182,9 @@ export class PupptyeerClient {
 
   /** Spawn command in a fresh PTY; resolves to the new session id. */
   newSession(opts: NewSessionOptions): Promise<string>;
+
+  /** newSession resolving to the id and the child's process id (0 when the daemon reports none). */
+  createSession(opts: NewSessionOptions): Promise<SessionRef>;
 
   /**
    * Continue if alive, else create: if an alive session already holds

@@ -16,16 +16,18 @@ from pupptyeer_client import (
     Cursor,
     PupptyeerClient,
     Screen,
+    SessionRef,
     default_socket_path,
 )
 
 # Kept in step with the pupptyeer project release (see PROTOCOL.md / git tags).
-__version__ = "0.10.3"
+__version__ = "0.11.0"
 
 __all__ = [
     "PupptyeerClient",
     "Screen",
     "Cursor",
+    "SessionRef",
     "DEFAULT_NAMESPACE",
     "default_socket_path",
 ]

@@ -153,7 +153,7 @@ func TestAttachToAClosedSessionIsRefused(t *testing.T) {
 	c := newConn(srv, a)
 
 	sess.core.Locked(func(lc ptysession.LockedSession) { sess.closed = true })
-	if sess.attach(c, 1, 80, 24) {
+	if sess.attach(c, 1, 80, 24, true) {
 		t.Fatal("attach to a closed session succeeded")
 	}
 	if len(c.out) != 0 || len(sess.attachments) != 0 {
@@ -451,7 +451,7 @@ func TestEndNoticeSkipsAConnAttachedToANewerSession(t *testing.T) {
 	defer peer.Close()
 	c := newConn(srv, nc)
 
-	if !older.attach(c, 1, 80, 24) || !newer.attach(c, 2, 80, 24) {
+	if !older.attach(c, 1, 80, 24, true) || !newer.attach(c, 2, 80, 24, true) {
 		t.Fatal("attach refused")
 	}
 	for len(c.out) > 0 {

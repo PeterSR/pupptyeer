@@ -156,9 +156,14 @@ export class PupptyeerClient {
   // getOrCreate: when an alive session already holds requestedId, return it as
   // is (continuation) instead of erroring on the clash.
   // namespace selects the session's namespace (default: the connection's).
-  async newSession({ command, args = [], cwd = "", env, cols = 80, rows = 24, raw = false, requestedId = "", getOrCreate = false, namespace }) {
+  async newSession(opts) {
+    return (await this.createSession(opts)).id;
+  }
+  // createSession is newSession resolving to { id, pid }: the child's process
+  // id, 0 when the daemon reports none.
+  async createSession({ command, args = [], cwd = "", env, cols = 80, rows = 24, raw = false, requestedId = "", getOrCreate = false, namespace }) {
     const r = await this._call({ type: "new_session", namespace: this._ns(namespace), command, args, cwd, env, cols, rows, raw, requested_id: requestedId, get_or_create: getOrCreate });
-    return r.session;
+    return { id: r.session, pid: r.pid ?? 0 };
   }
   // ensureSession is "continue if alive, else create": if an alive session
   // already holds id it is returned (returns false); otherwise a new session is
@@ -177,9 +182,12 @@ export class PupptyeerClient {
     const msg = all ? { type: "list_sessions", all: true } : { type: "list_sessions", namespace: this._ns(namespace) };
     return (await this._call(msg)).sessions || [];
   }
-  async attach(session, { cols = 0, rows = 0, namespace } = {}) {
+  // output: false attaches without output: this connection still counts as
+  // attached, votes on the size and hears exit and session_closed, but gets no
+  // scrollback replay and no output frames.
+  async attach(session, { cols = 0, rows = 0, output = true, namespace } = {}) {
     try {
-      await this._call({ type: "attach", namespace: this._ns(namespace), session, cols, rows });
+      await this._call({ type: "attach", namespace: this._ns(namespace), session, cols, rows, output });
     } catch (e) {
       if (e.reply?.exit_code != null) {
         throw new SessionExitedError(session, e.reply.exit_code);

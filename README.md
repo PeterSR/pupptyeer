@@ -308,7 +308,9 @@ straight from [GitHub Releases](https://github.com/PeterSR/pupptyeer/releases/la
 
 NDJSON over a unix socket: one JSON object per line, raw PTY bytes base64 in `data`. Verbs:
 `new_session`, `list_sessions`, `attach`/`detach`, `write_pane`, `capture_pane`, `resize`, `kill`,
-`gc` (reap sessions idle past a threshold). Full spec in [`PROTOCOL.md`](PROTOCOL.md).
+`gc` (reap sessions idle past a threshold). Full spec in [`PROTOCOL.md`](PROTOCOL.md). `new_session`
+replies with the child's `pid`, and `attach` with `output:false` joins a session (size vote, `exit`,
+`session_closed`) without receiving its bytes.
 
 A session is addressed by `(namespace, id)`. Every session-addressed verb carries an optional
 `namespace` (omitted ⇒ `"default"`, so old clients are unaffected); ids are unique within a namespace
