@@ -1,6 +1,7 @@
 package server
 
 import (
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,10 +42,38 @@ type session struct {
 	created time.Time
 
 	core *ptysession.Session
+	// scope is the systemd scope the child was filed under, zero if none. It
+	// can arrive after placement returned (see scopePlacer.place), so it is
+	// read and written under scopeMu; scopeEnded is set once the session's
+	// teardown has taken it.
+	scopeMu    sync.Mutex
+	scope      scopeRef
+	scopeEnded bool
 
 	attachments map[*conn]winsize
 	rawSubs     map[*rawConn]struct{} // raw firehose subscribers (see raw.go)
+	// closed is set under the core lock once onExit has taken its snapshot of
+	// attachments; an attach that finds it set heard nothing and must not be
+	// registered.
+	closed bool
+
+	// ready is closed once the session is set up and its caller has settled
+	// whether it is registered. onExit waits on it: a program that exits at
+	// once would otherwise run onExit before s.core is set, and deregister
+	// before addSession, leaving a dead session listed for good.
+	ready     chan struct{}
+	readyOnce sync.Once
+
+	// gone is closed once the session has left the registry and told its
+	// attached connections, by onExit or, for a session whose read loop never
+	// ends, by kill giving up on it.
+	gone     chan struct{}
+	goneOnce sync.Once
 }
+
+// markReady releases onExit; call it after addSession, or before killing a
+// session that will never be registered.
+func (s *session) markReady() { s.readyOnce.Do(func() { close(s.ready) }) }
 
 func newSession(srv *Server, p protocol.Message) (*session, error) {
 	id := p.RequestedID
@@ -70,6 +99,8 @@ func newSession(srv *Server, p protocol.Message) (*session, error) {
 		created:     time.Now(),
 		attachments: make(map[*conn]winsize),
 		rawSubs:     make(map[*rawConn]struct{}),
+		ready:       make(chan struct{}),
+		gone:        make(chan struct{}),
 	}
 
 	core, err := ptysession.Start(ptysession.Config{
@@ -88,6 +119,9 @@ func newSession(srv *Server, p protocol.Message) (*session, error) {
 		return nil, err
 	}
 	s.core = core
+	if srv.placer != nil {
+		s.adoptScope(srv.placer.place(core.Pid(), s.namespace, s.id, s.command, s.cwd, core.Done(), s.adoptScope))
+	}
 	return s, nil
 }
 
@@ -110,9 +144,26 @@ func (s *session) onOutput(chunk []byte) {
 // onExit emits exit/closed to attached conns and removes the session from the
 // registry. Invoked once by the core after the child is reaped.
 func (s *session) onExit(exitCode int) {
+	<-s.ready
+	// A kill or a daemon shutdown ended it, not the program: no exit to keep.
+	s.srv.finishSession(s, exitCode, !s.core.Killed() && !s.srv.closing.Load())
+	s.notifyClosed(exitCode)
+	// A killed session's scope was already ended by kill, and a shutdown's by
+	// Close.
+	if ref := s.endScope(); ref.unit != "" && !s.core.Killed() && !s.srv.closing.Load() {
+		go s.srv.placer.release(ref)
+	}
+	s.goneOnce.Do(func() { close(s.gone) })
+}
+
+// notifyClosed tells the attached connections and raw subscribers the session
+// is over. Both onExit and abandon run it, and whichever is second finds
+// nobody left to tell: closed refuses any attach after the first.
+func (s *session) notifyClosed(exitCode int) {
 	var conns []*conn
 	var raws []*rawConn
 	s.core.Locked(func(lc ptysession.LockedSession) {
+		s.closed = true
 		conns = make([]*conn, 0, len(s.attachments))
 		for c := range s.attachments {
 			conns = append(conns, c)
@@ -126,18 +177,30 @@ func (s *session) onExit(exitCode int) {
 	})
 
 	for _, c := range conns {
+		// Attached to a newer session of the same id by now: it is not
+		// this one's to be told about.
+		if !c.attachedTo(s) {
+			continue
+		}
 		if !s.core.Killed() {
 			code := exitCode
 			c.send(protocol.Message{Type: protocol.TypeExit, Namespace: s.namespace, Session: s.id, ExitCode: &code})
 		}
 		c.send(protocol.Message{Type: protocol.TypeSessionClosed, Namespace: s.namespace, Session: s.id})
-		c.dropSession(s.namespace, s.id)
+		c.dropSession(s)
 	}
 	// Raw firehose has no framing to carry an exit code: EOF is the signal.
 	for _, rc := range raws {
 		rc.shutdown()
 	}
-	s.srv.removeSession(s)
+}
+
+// abandon deregisters a killed session whose read loop has not ended (see
+// ShutdownKillWait). A real onExit that comes later finds nothing left to do.
+func (s *session) abandon() {
+	s.srv.finishSession(s, 0, false)
+	s.notifyClosed(0)
+	s.goneOnce.Do(func() { close(s.gone) })
 }
 
 func (s *session) lastActive() time.Time { return s.core.LastActivity() }
@@ -162,13 +225,21 @@ func (s *session) info() protocol.SessionInfo {
 	}
 }
 
-// attach adds c, applies the (possibly shrunk) effective size, then replays
-// the ring as output frames terminated by scrollback_end. All under the core
-// lock so the replay is serialised against live output (see the session-type
-// doc comment).
-func (s *session) attach(c *conn, cols, rows int) {
-	c.addSession(s.namespace, s.id)
+// attach adds c, answers the request with attached, applies the (possibly
+// shrunk) effective size, then replays the ring as output frames terminated
+// by scrollback_end. All under the core lock so the replay is serialised
+// against live output (see the session-type doc comment). It returns false,
+// having sent nothing, when the session has already exited: its onExit has
+// run, so c would never hear it end.
+func (s *session) attach(c *conn, reqID, cols, rows int) bool {
+	ok := false
 	s.core.Locked(func(lc ptysession.LockedSession) {
+		if s.closed {
+			return
+		}
+		ok = true
+		c.send(protocol.Message{Type: protocol.TypeAttached, ID: reqID, Namespace: s.namespace, Session: s.id})
+		c.addSession(s)
 		s.attachments[c] = winsize{cols, rows}
 		s.recomputeSizeLocked(lc)
 		snapshot := lc.Snapshot()
@@ -181,6 +252,7 @@ func (s *session) attach(c *conn, cols, rows int) {
 		}
 		c.send(protocol.Message{Type: protocol.TypeScrollbackEnd, Namespace: s.namespace, Session: s.id})
 	})
+	return ok
 }
 
 func (s *session) detach(c *conn) {
@@ -188,7 +260,7 @@ func (s *session) detach(c *conn) {
 		delete(s.attachments, c)
 		s.recomputeSizeLocked(lc)
 	})
-	c.dropSession(s.namespace, s.id)
+	c.dropSession(s)
 }
 
 // attachRaw registers a raw firehose subscriber and replays the current
@@ -197,6 +269,10 @@ func (s *session) detach(c *conn) {
 // on size and do not run the emulator.
 func (s *session) attachRaw(rc *rawConn) {
 	s.core.Locked(func(lc ptysession.LockedSession) {
+		if s.closed {
+			rc.shutdown()
+			return
+		}
 		s.rawSubs[rc] = struct{}{}
 		if snapshot := lc.Snapshot(); len(snapshot) > 0 {
 			rc.enqueue(snapshot)
@@ -238,9 +314,54 @@ func (s *session) recomputeSizeLocked(lc ptysession.LockedSession) {
 	lc.Resize(cols, rows)
 }
 
+// adoptScope records the scope the child was filed under. One that arrives
+// after the session's teardown took its scope has nobody left to end it, so it
+// is retired here, the way teardown would have.
+func (s *session) adoptScope(ref scopeRef) {
+	s.scopeMu.Lock()
+	if s.scopeEnded {
+		s.scopeMu.Unlock()
+		if ref.unit != "" && s.srv.placer != nil {
+			if s.core.Killed() || s.srv.closing.Load() {
+				s.srv.placer.end(ref)
+			} else {
+				s.srv.placer.release(ref)
+			}
+		}
+		return
+	}
+	if s.scope.unit == "" {
+		s.scope = ref
+	}
+	s.scopeMu.Unlock()
+	s.core.SetCgroup(ref.cg)
+}
+
+// endScope returns the session's scope for its teardown and marks the scope as
+// taken, so a late one is retired by adoptScope.
+func (s *session) endScope() scopeRef {
+	s.scopeMu.Lock()
+	defer s.scopeMu.Unlock()
+	s.scopeEnded = true
+	return s.scope
+}
+
 func (s *session) write(b []byte) error { return s.core.Write(b) }
 
-// kill tears the PTY down and waits for the read loop to drain.
-func (s *session) kill() { s.core.Kill() }
+// kill ends the session the way the shutdown's last step does, and waits for
+// it to leave the registry, at most ShutdownKillWait, after which the session
+// is deregistered regardless.
+func (s *session) kill() {
+	s.core.ForceKill()
+	if ref := s.endScope(); s.srv.placer != nil && ref.unit != "" {
+		s.srv.placer.end(ref)
+	}
+	s.core.Release()
+	select {
+	case <-s.gone:
+	case <-time.After(ShutdownKillWait):
+		s.abandon()
+	}
+}
 
 func newID() string { return uuid.NewString() }

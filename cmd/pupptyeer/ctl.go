@@ -127,6 +127,7 @@ func runCtl(args []string) error {
 
 	case "capture":
 		render := false
+		pngPath := ""
 		settleMs := 0
 		rest := args[1:]
 		for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
@@ -134,9 +135,15 @@ func runCtl(args []string) error {
 			case rest[0] == "--render":
 				render = true
 				rest = rest[1:]
+			case rest[0] == "--png":
+				if len(rest) < 2 {
+					return errors.New("usage: pupptyeer ctl capture [--render] [--png <file|->] [--settle <ms>] <session>")
+				}
+				pngPath = rest[1]
+				rest = rest[2:]
 			case rest[0] == "--settle":
 				if len(rest) < 2 {
-					return errors.New("usage: pupptyeer ctl capture [--render] [--settle <ms>] <session>")
+					return errors.New("usage: pupptyeer ctl capture [--render] [--png <file|->] [--settle <ms>] <session>")
 				}
 				ms, err := strconv.Atoi(rest[1])
 				if err != nil || ms < 0 {
@@ -149,11 +156,22 @@ func runCtl(args []string) error {
 			}
 		}
 		if len(rest) < 1 {
-			return errors.New("usage: pupptyeer ctl capture [--render] [--settle <ms>] <session>")
+			return errors.New("usage: pupptyeer ctl capture [--render] [--png <file|->] [--settle <ms>] <session>")
 		}
 		var opts []client.CaptureOption
 		if settleMs > 0 {
 			opts = append(opts, client.WithSettle(settleMs))
+		}
+		if pngPath != "" {
+			data, err := c.CaptureScreenPNG(rest[0], opts...)
+			if err != nil {
+				return err
+			}
+			if pngPath == "-" {
+				_, err = os.Stdout.Write(data)
+				return err
+			}
+			return os.WriteFile(pngPath, data, 0o644)
 		}
 		if render {
 			scr, err := c.CaptureScreen(rest[0], opts...)
@@ -556,7 +574,7 @@ func ctlAttachInteractive(c *client.Client, session string, cfg config) error {
 		cols, rows = 0, 0
 	}
 	if err := c.Attach(session, cols, rows); err != nil {
-		return err
+		return reportExited(err)
 	}
 	oldState, err := term.MakeRaw(fd)
 	if err != nil {
@@ -644,12 +662,23 @@ func ctlAttachInteractive(c *client.Client, session string, cfg config) error {
 	}
 }
 
+// reportExited turns an attach to an already-exited session into the same
+// "[session exited: code N]" line a live attach prints when the program ends.
+func reportExited(err error) error {
+	var ex *client.ExitedError
+	if errors.As(err, &ex) {
+		fmt.Fprintf(os.Stderr, "[session exited: code %d]\n", ex.ExitCode)
+		return nil
+	}
+	return err
+}
+
 // ctlAttach streams a session's output to stdout until the session
 // closes or the user interrupts. Read-only (does not forward stdin);
 // used for `attach -r` and whenever stdin is not a terminal.
 func ctlAttach(c *client.Client, session string) error {
 	if err := c.Attach(session, 0, 0); err != nil {
-		return err
+		return reportExited(err)
 	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
@@ -737,6 +766,17 @@ func ctlExpect(c *client.Client, args []string) error {
 	}
 
 	if err := c.Attach(session, 0, 0); err != nil {
+		// Exited before we attached: that satisfies --exit, and no other
+		// trigger can fire any more.
+		var ex *client.ExitedError
+		if errors.As(err, &ex) {
+			if *exitFlag {
+				fmt.Printf("exit code=%d\n", ex.ExitCode)
+				return nil
+			}
+			fmt.Println("closed")
+			return &exitError{code: 3}
+		}
 		return err
 	}
 	defer func() { _ = c.Detach(session) }()

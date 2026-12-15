@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 
 SOCKDIR=$(mktemp -d)
 export PUPPTYEER_SOCK="$SOCKDIR/conf.sock"
+# Never create scopes under, or stop, the user's real pupptyeer slice.
+export PUPPTYEER_SYSTEMD_SCOPES=0
 trap 'rm -rf "$SOCKDIR"' EXIT
 
 echo "building daemon…"

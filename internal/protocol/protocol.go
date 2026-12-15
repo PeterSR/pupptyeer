@@ -90,6 +90,11 @@ type Message struct {
 	SettleMs  int  `json:"settle_ms,omitempty"`  // hold reply until PTY quiet for this long
 	TimeoutMs int  `json:"timeout_ms,omitempty"` // cap on settle wait; <=0 uses the default
 
+	// Format selects the capture encoding: empty is the default, "png" draws
+	// the rendered screen as an image (needs Render) and answers with Format
+	// "png", base64 PNG in Data, and Cols/Rows.
+	Format string `json:"format,omitempty"`
+
 	// rendered capture response (Render == true). Cols/Rows above carry the
 	// grid dimensions; Lines/Cursor/AltScreen describe the visible screen.
 	Lines     []string `json:"lines,omitempty"`
@@ -162,6 +167,11 @@ func (e *Encoder) Encode(m Message) error {
 	return err
 }
 
+// MaxLine is the longest line a decoder accepts, newline included (a
+// bufio.Scanner token limit of N takes N-1 bytes before the newline); the
+// Go client's decoder (and so MCP) drops the connection on a longer one.
+const MaxLine = 1024 * 1024
+
 // Decoder reads newline-delimited messages from r. It uses a large
 // buffer because base64 output lines can be tens of KiB.
 type Decoder struct {
@@ -173,7 +183,7 @@ func NewDecoder(r io.Reader) *Decoder {
 	sc := bufio.NewScanner(r)
 	// PTY output chunks are capped at 32 KiB → ~44 KiB base64 plus
 	// envelope; 1 MiB max token leaves generous headroom.
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), MaxLine)
 	return &Decoder{sc: sc}
 }
 

@@ -15,6 +15,8 @@ go build -o "$bin" ./cmd/pupptyeer
 
 work=$(mktemp -d)
 export PUPPTYEER_SOCK="$work/daemon.sock"
+# Never create scopes under, or stop, the user's real pupptyeer slice.
+export PUPPTYEER_SYSTEMD_SCOPES=0
 trap 'kill "$daemon_pid" 2>/dev/null || true; rm -rf "$work" "$(dirname "$bin")"' EXIT
 
 "$bin" daemon &

@@ -54,3 +54,31 @@ func TestNewDaemonStartsWhenSocketFree(t *testing.T) {
 		t.Errorf("daemon should have bound the socket: %v", err)
 	}
 }
+
+func TestScopesEnabled(t *testing.T) {
+	for _, c := range []struct {
+		val  string
+		set  bool
+		want bool
+	}{{"", false, true}, {"1", true, true}, {"", true, true}, {"0", true, false}} {
+		t.Setenv("PUPPTYEER_SYSTEMD_SCOPES", c.val) // registers the restore
+		if !c.set {
+			os.Unsetenv("PUPPTYEER_SYSTEMD_SCOPES")
+		}
+		if got := scopesEnabled(); got != c.want {
+			t.Errorf("PUPPTYEER_SYSTEMD_SCOPES=%q (set=%v): scopesEnabled() = %v, want %v", c.val, c.set, got, c.want)
+		}
+	}
+}
+
+func TestSvcEnvCarriesTheOverrides(t *testing.T) {
+	t.Setenv("PUPPTYEER_SOCK", "/tmp/x.sock")
+	t.Setenv("PUPPTYEER_CONFIG", "/tmp/x.toml")
+	t.Setenv("PUPPTYEER_SYSTEMD_SCOPES", "0")
+	env := svcEnv()
+	for k, v := range map[string]string{"PUPPTYEER_SOCK": "/tmp/x.sock", "PUPPTYEER_CONFIG": "/tmp/x.toml", "PUPPTYEER_SYSTEMD_SCOPES": "0"} {
+		if env[k] != v {
+			t.Errorf("svcEnv()[%s] = %q, want %q", k, env[k], v)
+		}
+	}
+}

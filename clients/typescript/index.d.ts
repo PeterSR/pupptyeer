@@ -134,6 +134,15 @@ export interface Screen {
   altScreen: boolean;
 }
 
+/** Thrown by attach for a session whose program has exited (within the
+ * daemon's exit retention window). A plain "session not found" error instead
+ * means the session is lost. */
+export class SessionExitedError extends Error {
+  constructor(session: string, exitCode: number);
+  readonly session: string;
+  readonly exitCode: number;
+}
+
 /** Thin client for the pupptyeer daemon (NDJSON over a unix socket). */
 export class PupptyeerClient {
   /** The connection's default namespace. */
@@ -177,7 +186,8 @@ export class PupptyeerClient {
    */
   listSessions(opts?: ListOptions): Promise<SessionInfo[]>;
 
-  /** Subscribe this connection to the session's live output. */
+  /** Subscribe this connection to the session's live output. Rejects with
+   * SessionExitedError when the session's program has exited. */
   attach(session: string, opts?: AttachOptions): Promise<void>;
 
   /** Stop this connection's subscription to the session. */
@@ -201,6 +211,13 @@ export class PupptyeerClient {
    * quiet - the usual way to read a TUI after sending input.
    */
   captureScreen(session: string, opts?: CaptureOptions): Promise<Screen>;
+
+  /**
+   * Return the rendered screen drawn as PNG bytes (fixed cell size). Errors
+   * on a raw session. With opts.settleMs, first waits for the screen to go
+   * quiet.
+   */
+  captureScreenPng(session: string, opts?: CaptureOptions): Promise<Buffer>;
 
   /** Update this client's desired size for the session. */
   resize(session: string, cols: number, rows: number, opts?: NamespaceOption): void;

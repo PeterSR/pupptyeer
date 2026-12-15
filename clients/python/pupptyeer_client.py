@@ -63,6 +63,25 @@ class Screen:
     alt_screen: bool = False
 
 
+class SessionExited(RuntimeError):
+    """Raised by attach for a session whose program has exited (within the
+    daemon's exit retention window). A plain "session not found" error
+    instead means the session is lost."""
+
+    def __init__(self, session: str, exit_code: int):
+        super().__init__("session %s exited with code %d" % (session, exit_code))
+        self.session = session
+        self.exit_code = exit_code
+
+
+class _ReplyError(RuntimeError):
+    """An error reply, kept whole so attach can read its exit_code."""
+
+    def __init__(self, reply: dict):
+        super().__init__(reply.get("message", "error"))
+        self.reply = reply
+
+
 class PupptyeerClient:
     def __init__(self, sock: socket.socket, namespace: str = DEFAULT_NAMESPACE):
         self._sock = sock
@@ -164,7 +183,7 @@ class PupptyeerClient:
             raise TimeoutError("no reply for id %d" % mid)
         reply = slot[1] or {}
         if reply.get("type") == "error":
-            raise RuntimeError(reply.get("message", "error"))
+            raise _ReplyError(reply)
         return reply
 
     def on_output(self, session: str, fn: Callable[[bytes], None],
@@ -248,8 +267,13 @@ class PupptyeerClient:
 
     def attach(self, session: str, cols: int = 0, rows: int = 0,
                namespace: Optional[str] = None) -> None:
-        self._call({"type": "attach", "namespace": self._ns(namespace),
-                    "session": session, "cols": cols, "rows": rows})
+        try:
+            self._call({"type": "attach", "namespace": self._ns(namespace),
+                        "session": session, "cols": cols, "rows": rows})
+        except _ReplyError as e:
+            if e.reply.get("exit_code") is not None:
+                raise SessionExited(session, e.reply["exit_code"]) from None
+            raise
 
     def detach(self, session: str, namespace: Optional[str] = None) -> None:
         self._send({"type": "detach", "namespace": self._ns(namespace),
@@ -269,6 +293,20 @@ class PupptyeerClient:
                         "session": session,
                         "settle_ms": settle_ms, "timeout_ms": timeout_ms})
         return base64.b64decode(r.get("data", "") or "")
+
+    def capture_screen_png(self, session: str, settle_ms: int = 0,
+                           timeout_ms: int = 0, namespace: Optional[str] = None) -> bytes:
+        """Return the rendered screen drawn as PNG bytes (fixed cell size).
+        Errors on a raw session, like capture_screen. With settle_ms > 0,
+        first waits for the screen to go quiet."""
+        r = self._call({"type": "capture_pane", "namespace": self._ns(namespace),
+                        "session": session,
+                        "render": True, "format": "png", "settle_ms": settle_ms,
+                        "timeout_ms": timeout_ms})
+        # An older daemon ignores format and answers a rendered screen.
+        if r.get("format") != "png" or not r.get("data"):
+            raise RuntimeError("daemon does not support PNG capture")
+        return base64.b64decode(r["data"])
 
     def capture_screen(self, session: str, settle_ms: int = 0,
                        timeout_ms: int = 0, namespace: Optional[str] = None) -> Screen:

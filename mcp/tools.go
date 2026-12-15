@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -134,9 +135,10 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 
 	s.AddTool(
 		mcp.NewTool("read_screen",
-			mcp.WithDescription("Read the session's screen. By default returns the rendered visible grid (escape codes applied, one line per row) - the right view for inspecting a TUI. Set render=false for raw scrollback text (ANSI included). settle_ms waits for the screen to go quiet before reading (use it after sending input); timeout_ms caps that wait. This reports what is on the screen, not what it means."),
+			mcp.WithDescription("Read the session's screen. By default returns the rendered visible grid (escape codes applied, one line per row) - the right view for inspecting a TUI. Set render=false for raw scrollback text (ANSI included). Set format=png to get the rendered screen as an image instead (colours, bold, reverse video and the cursor are visible; needs render=true). settle_ms waits for the screen to go quiet before reading (use it after sending input); timeout_ms caps that wait. This reports what is on the screen, not what it means."),
 			mcp.WithString("session", mcp.Description("session id"), mcp.Required()),
 			mcp.WithBoolean("render", mcp.Description("rendered visible grid (default true); false for raw scrollback text")),
+			mcp.WithString("format", mcp.Description("\"text\" (default) or \"png\" for the rendered screen as an image"), mcp.Enum("text", "png")),
 			mcp.WithNumber("settle_ms", mcp.Description("wait until no output for this many ms before reading (0 = no wait)")),
 			mcp.WithNumber("timeout_ms", mcp.Description("cap on the settle wait in ms; <=0 uses the daemon default")),
 			mcp.WithString("namespace", mcp.Description("session's namespace (default \"default\")"))),
@@ -149,6 +151,13 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 			if err != nil {
 				return mcp.NewToolResultErrorf("%v", err), nil
 			}
+			format := r.GetString("format", "text")
+			if format != "text" && format != "png" {
+				return mcp.NewToolResultErrorf("unknown format %q (want text or png)", format), nil
+			}
+			if format == "png" && !r.GetBool("render", true) {
+				return mcp.NewToolResultErrorf("format=png requires render=true"), nil
+			}
 			var opts []client.CaptureOption
 			if ms := r.GetInt("settle_ms", 0); ms > 0 {
 				opts = append(opts, client.WithSettle(ms))
@@ -158,6 +167,13 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 			}
 			if ns := r.GetString("namespace", ""); ns != "" {
 				opts = append(opts, client.WithCaptureNamespace(ns))
+			}
+			if format == "png" {
+				data, err := c.CaptureScreenPNG(session, opts...)
+				if err != nil {
+					return mcp.NewToolResultErrorf("%v", err), nil
+				}
+				return mcp.NewToolResultImage("rendered screen", base64.StdEncoding.EncodeToString(data), "image/png"), nil
 			}
 			if !r.GetBool("render", true) {
 				data, err := c.CapturePane(session, opts...)

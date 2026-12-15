@@ -36,12 +36,12 @@ func svcConfig() *service.Config {
 	}
 }
 
-// svcEnv carries the socket/config overrides from the installing shell into
-// the service definition, so the service does not silently bind a different
-// socket than the CLI talks to. Returns nil when neither is set.
+// svcEnv carries the socket/config/scope overrides from the installing shell
+// into the service definition, so the service does not silently bind a
+// different socket than the CLI talks to. Returns nil when none is set.
 func svcEnv() map[string]string {
 	env := map[string]string{}
-	for _, k := range []string{"PUPPTYEER_SOCK", "PUPPTYEER_CONFIG"} {
+	for _, k := range []string{"PUPPTYEER_SOCK", "PUPPTYEER_CONFIG", "PUPPTYEER_SYSTEMD_SCOPES"} {
 		if v := os.Getenv(k); v != "" {
 			env[k] = v
 		}
@@ -86,6 +86,11 @@ func (p *daemonProgram) Stop(s service.Service) error {
 	return nil
 }
 
+// scopesEnabled reports whether sessions are filed under systemd scopes:
+// always, unless PUPPTYEER_SYSTEMD_SCOPES=0 says to keep them in the daemon's
+// cgroup.
+func scopesEnabled() bool { return os.Getenv("PUPPTYEER_SYSTEMD_SCOPES") != "0" }
+
 // newDaemon prepares the per-user socket directory and returns a listening
 // server. It does not serve - the caller drives Serve. Shared by the
 // foreground run and the service run.
@@ -129,6 +134,9 @@ func newDaemon() (*server.Server, string, error) {
 	if err := os.Chmod(sock, 0o600); err != nil {
 		_ = srv.Close()
 		return nil, "", fmt.Errorf("chmod socket: %w", err)
+	}
+	if scopesEnabled() {
+		srv.EnableScopes()
 	}
 
 	// Optional raw firehose: a second socket alongside the main one, mode 0600,

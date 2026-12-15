@@ -18,11 +18,13 @@ clients** in the same change.
 | list sessions (scoped) | `list_sessions{namespace}` | `ListSessions([ns])` | `listSessions({namespace?})` | `list_sessions(namespace?)` |
 | list sessions (all namespaces) | `list_sessions{all}` | `ListAllSessions()` | `listSessions({all:true})` | `list_sessions(all=True)` |
 | attach (stream) | `attach` | `Attach(id,cols,rows)` | `attach(id,{cols,rows})` | `attach(id,cols,rows)` |
+| attach to an exited session | `attach` → `error{exit_code}` | `*ExitedError{ExitCode}` | rejects with `SessionExitedError` (`.exitCode`) | raises `SessionExited` (`.exit_code`) |
 | detach | `detach` | `Detach(id)` | `detach(id)` | `detach(id)` |
 | write (raw bytes) | `write_pane` | `WritePane(id,[]byte)` | `writeBytes(id,buf)` | `write_pane(id,bytes)` |
 | write (text) | `write_pane` | `WritePane(id,[]byte(s))` | `writePane(id,text)` | `write_pane(id,str)` |
 | capture buffer | `capture_pane` | `CapturePane(id[,WithSettle…])` | `capturePane(id,{settleMs?})` | `capture_pane(id,settle_ms?)` |
 | render screen | `capture_pane{render}` | `CaptureScreen(id[,WithSettle…])` | `captureScreen(id,{settleMs?})` | `capture_screen(id,settle_ms?)` |
+| render screen as PNG | `capture_pane{render,format:"png"}`; a reply whose `format` is not `"png"` or whose `data` is empty is the error "daemon does not support PNG capture" | `CaptureScreenPNG(id[,WithSettle…])` | `captureScreenPng(id,{settleMs?})` | `capture_screen_png(id,settle_ms?)` |
 | resize | `resize` | `Resize(id,cols,rows)` | `resize(id,cols,rows)` | `resize(id,cols,rows)` |
 | kill | `kill` | `Kill(id)` | `kill(id)` | `kill(id)` |
 | gc (reap idle, scoped) | `gc{namespace}` | `GC(maxIdleSeconds[,ns])` | `gc(maxIdleSeconds,{namespace?})` | `gc(max_idle_seconds,namespace?)` |
@@ -43,3 +45,5 @@ clients** in the same change.
   conformance suite. The daemon implements it; clients add it only where wanted. Today only the Go
   client exposes it (`AttachRaw(id) net.Conn`); its absence in TypeScript/Python is **not** a parity
   break. The in-band `raw:true` session flag above, by contrast, **is** in the matrix.
+- **`Done()` on the Go client** is connection plumbing (it closes when the connection ends, and MCP
+  uses it); TypeScript and Python have no counterpart, so it is not a parity row.

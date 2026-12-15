@@ -2,9 +2,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	client "github.com/PeterSR/pupptyeer/clients/go"
@@ -299,6 +306,91 @@ func main() {
 	if err := c.Kill(defID); err != nil {
 		fail("kill(default): %v", err)
 	}
+
+	// exited vs lost: an exited program's code is kept for a later attach; a
+	// killed session is simply not found.
+	exID := "exit-" + marker
+	if _, err := c.NewSession("sh", []string{"-c", "exit 7"}, "", nil, 80, 24, client.WithSessionID(exID)); err != nil {
+		fail("new_session(exit 7): %v", err)
+	}
+	exDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(exDeadline) {
+		ss, _ := c.ListSessions()
+		if !containsID(ss, exID) {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	var ex *client.ExitedError
+	if err := c.Attach(exID, 0, 0); !errors.As(err, &ex) || ex.ExitCode != 7 {
+		fail("attach to an exited session = %v, want ExitedError with code 7", err)
+	}
+	if err := c.Attach(id, 0, 0); err == nil || errors.As(err, &ex) || !strings.Contains(err.Error(), "not found") {
+		fail("attach to a killed session = %v, want session not found", err)
+	}
+
+	// PNG capture: a red-background cell renders to a real image, wider than tall at 80x24.
+	idPNG, err := c.NewSession("sh", []string{"-c", "printf '\\033[41mX\\033[0m'; sleep 2"}, "", nil, 80, 24)
+	if err != nil {
+		fail("new_session(png): %v", err)
+	}
+	pngData, err := c.CaptureScreenPNG(idPNG, client.WithSettle(200), client.WithTimeout(2000))
+	if err != nil {
+		fail("CaptureScreenPNG: %v", err)
+	}
+	if len(pngData) < 24 || !bytes.HasPrefix(pngData, []byte("\x89PNG\r\n\x1a\n")) {
+		fail("PNG capture does not start with the PNG signature")
+	}
+	pngW := binary.BigEndian.Uint32(pngData[16:20])
+	pngH := binary.BigEndian.Uint32(pngData[20:24])
+	if pngW == 0 || pngH == 0 || pngW <= pngH {
+		fail("PNG size %dx%d, want width > height > 0", pngW, pngH)
+	}
+	if err := c.Kill(idPNG); err != nil {
+		fail("kill(png): %v", err)
+	}
+
+	// A daemon that predates PNG capture ignores `format` and answers a plain rendered screen:
+	// the client must refuse it, not return an empty image.
+	oldDir, err := os.MkdirTemp("", "pupptyeer-old-")
+	if err != nil {
+		fail("tempdir: %v", err)
+	}
+	defer os.RemoveAll(oldDir)
+	oldPath := filepath.Join(oldDir, "old.sock")
+	oldLn, err := net.Listen("unix", oldPath)
+	if err != nil {
+		fail("listen: %v", err)
+	}
+	defer oldLn.Close()
+	go func() {
+		nc, err := oldLn.Accept()
+		if err != nil {
+			return
+		}
+		defer nc.Close()
+		r := bufio.NewReader(nc)
+		for {
+			line, err := r.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req map[string]any
+			if json.Unmarshal(line, &req) != nil {
+				return
+			}
+			reply, _ := json.Marshal(map[string]any{"type": "capture", "id": req["id"], "cols": 2, "rows": 1, "lines": []string{"hi"}})
+			_, _ = nc.Write(append(reply, '\n'))
+		}
+	}()
+	old, err := client.Dial(oldPath)
+	if err != nil {
+		fail("dial old daemon: %v", err)
+	}
+	if _, err := old.CaptureScreenPNG("s"); err == nil || !strings.Contains(err.Error(), "does not support PNG capture") {
+		fail("PNG capture from a daemon without PNG support = %v, want a does-not-support error", err)
+	}
+	old.Close()
 
 	fmt.Println("OK go")
 }
