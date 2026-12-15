@@ -10,9 +10,9 @@ clients** in the same change.
 | connect (or scream) | - | `client.Connect(WithSocket?,WithNamespace?)` (or `Dial(sock)`) | `PupptyeerClient.connect(sock \| {socket?,namespace?})` | `PupptyeerClient.connect(socket?,namespace?)` |
 | default socket resolve | - | `DefaultSocketPath()` | `defaultSocketPath()` | `default_socket_path()` |
 | connection default namespace | - | `WithNamespace(ns)` at Connect / `Namespace()` | `connect({namespace})` / `.namespace` | `connect(namespace=…)` / `.namespace` |
-| per-call namespace override | `<verb>{namespace}` | trailing `ns ...string` / `InNamespace` / `WithCaptureNamespace` | `{namespace}` in each call's opts | `namespace=…` kwarg on each call |
+| per-call namespace override | `<verb>{namespace}` | trailing `ns ...string` / `InNamespace` / `WithAttachNamespace` / `WithCaptureNamespace` | `{namespace}` in each call's opts | `namespace=…` kwarg on each call |
 | spawn session | `new_session` | `NewSession(cmd,args,cwd,env,cols,rows[,opts])` | `newSession({command,args,cwd,env,cols,rows,raw?,namespace?})` | `new_session(command,args,cwd,env,cols,rows,raw?,namespace?)` |
-| spawn session, with child pid | `new_session` → `ok{pid}` | `CreateSession(…)` → `SessionRef{ID,Pid}` (`NewSession` unchanged) | `createSession({…})` → `{id,pid}` (`newSession` unchanged) | `create_session(…)` → `{"id","pid"}` (`new_session` unchanged) |
+| spawn session, with child pid | `new_session` → `ok{pid}` | `CreateSession(…)` → `SessionRef{ID,Pid}` (`NewSession` unchanged) | `createSession({…})` → `SessionRef{id,pid}` (`newSession` unchanged) | `create_session(…)` → `SessionRef(id,pid)` (`new_session` unchanged) |
 | session pid in listings | `SessionInfo.pid` | `SessionInfo.Pid` | `SessionInfo.pid` | `pid` key |
 | raw session (no emulator) | `new_session{raw}` | `WithRaw()` option | `newSession({…,raw:true})` | `new_session(…,raw=True)` |
 | caller-supplied id | `new_session{requested_id,get_or_create}` | `WithSessionID(id)` / `WithGetOrCreate()` options | `newSession({…,requestedId,getOrCreate})` | `new_session(…,requested_id=…,get_or_create=…)` |
@@ -20,7 +20,7 @@ clients** in the same change.
 | list sessions (scoped) | `list_sessions{namespace}` | `ListSessions([ns])` | `listSessions({namespace?})` | `list_sessions(namespace?)` |
 | list sessions (all namespaces) | `list_sessions{all}` | `ListAllSessions()` | `listSessions({all:true})` | `list_sessions(all=True)` |
 | attach (stream) | `attach` | `Attach(id,cols,rows)` | `attach(id,{cols,rows})` | `attach(id,cols,rows)` |
-| attach without output | `attach{output:false}` | `AttachWith(id,cols,rows,WithOutput(false))` | `attach(id,{…,output:false})` | `attach(id,…,output=False)` |
+| attach without output | `attach{output:false}` | `AttachWith(id,cols,rows,WithoutOutput())` | `attach(id,{…,output:false})` | `attach(id,…,output=False)` |
 | attach to an exited session | `attach` → `error{exit_code}` | `*ExitedError{ExitCode}` | rejects with `SessionExitedError` (`.exitCode`) | raises `SessionExited` (`.exit_code`) |
 | detach | `detach` | `Detach(id)` | `detach(id)` | `detach(id)` |
 | write (raw bytes) | `write_pane` | `WritePane(id,[]byte)` | `writeBytes(id,buf)` | `write_pane(id,bytes)` |

@@ -471,7 +471,7 @@ func main() {
 		}
 		return false
 	}
-	if err := v.AttachWith(idq, 40, 10, client.WithOutput(false)); err != nil {
+	if err := v.AttachWith(idq, 40, 10, client.WithoutOutput()); err != nil {
 		fail("attach(v, no output): %v", err)
 	}
 	if !waitV("scrollback_end", 3*time.Second) {
@@ -488,10 +488,17 @@ func main() {
 		fail("output-less attach received %d output frames", n)
 	}
 	ssQ, _ := c.ListSessions()
+	foundQ := false
 	for _, s := range ssQ {
-		if s.ID == idq && s.Attached != 2 {
-			fail("attached = %d, want 2", s.Attached)
+		if s.ID == idq {
+			foundQ = true
+			if s.Attached != 2 {
+				fail("attached = %d, want 2", s.Attached)
+			}
 		}
+	}
+	if !foundQ {
+		fail("session %s missing from the listing", idq)
 	}
 	if scr, err := c.CaptureScreen(idq, client.WithSettle(200), client.WithTimeout(2000)); err != nil || scr.Cols != 40 || scr.Rows != 10 {
 		fail("capture after output-less attach = %+v (%v), want 40x10", scr, err)
@@ -507,7 +514,7 @@ func main() {
 	if err != nil {
 		fail("new_session(ide): %v", err)
 	}
-	if err := v.AttachWith(ide, 0, 0, client.WithOutput(false)); err != nil {
+	if err := v.AttachWith(ide, 0, 0, client.WithoutOutput()); err != nil {
 		fail("attach(v, ide): %v", err)
 	}
 	if !waitV("session_closed", 5*time.Second) {

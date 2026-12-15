@@ -51,7 +51,7 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 
 	s.AddTool(
 		mcp.NewTool("new_session",
-			mcp.WithDescription("Spawn a command in a new PTY session; returns the session id."),
+			mcp.WithDescription("Spawn a command in a new PTY session; returns the session id, and the child pid as a second text item, pid N."),
 			mcp.WithString("command", mcp.Description("program to run"), mcp.Required()),
 			mcp.WithArray("args", mcp.Description("command arguments")),
 			mcp.WithString("cwd", mcp.Description("working directory")),

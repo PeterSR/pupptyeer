@@ -12,8 +12,6 @@ import (
 	"github.com/PeterSR/pupptyeer/internal/protocol"
 )
 
-// The pid in the create reply, the listing and a get_or_create continuation
-// is the child's own: the shell reports its pid from inside.
 func dialT(t *testing.T, sock string) *client.Client {
 	t.Helper()
 	c, err := client.Dial(sock)
@@ -24,6 +22,8 @@ func dialT(t *testing.T, sock string) *client.Client {
 	return c
 }
 
+// The pid in the create reply, the listing and a get_or_create continuation
+// is the child's own: the shell reports its pid from inside.
 func TestSessionPid(t *testing.T) {
 	sock := startServer(t)
 	c := dialT(t, sock)
@@ -40,30 +40,30 @@ func TestSessionPid(t *testing.T) {
 		return i >= 0 && bytes.Contains(b[i:], []byte("\n"))
 	})
 	fields := strings.Fields(string(out[bytes.Index(out, []byte("pid=")):]))
-	real, err := strconv.Atoi(strings.TrimPrefix(fields[0], "pid="))
+	want, err := strconv.Atoi(strings.TrimPrefix(fields[0], "pid="))
 	if err != nil {
 		t.Fatalf("parse pid from %q: %v", out, err)
 	}
-	if ref.Pid != real {
-		t.Fatalf("create pid = %d, the child's own is %d", ref.Pid, real)
+	if ref.Pid != want {
+		t.Fatalf("create pid = %d, the child's own is %d", ref.Pid, want)
 	}
 
 	ss, err := c.ListSessions()
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	if len(ss) != 1 || ss[0].Pid != real {
-		t.Fatalf("listed pid = %+v, want %d", ss, real)
+	if len(ss) != 1 || ss[0].Pid != want {
+		t.Fatalf("listed pid = %+v, want %d", ss, want)
 	}
 
 	again, err := c.CreateSession("sh", nil, "", nil, 80, 24, client.WithSessionID("pid-s"), client.WithGetOrCreate())
-	if err != nil || again.Pid != real {
-		t.Fatalf("get_or_create = %+v (%v), want pid %d", again, err, real)
+	if err != nil || again.Pid != want {
+		t.Fatalf("get_or_create = %+v (%v), want pid %d", again, err, want)
 	}
 
 	reaped, err := c.GC(0)
-	if err != nil || len(reaped) != 1 || reaped[0].Pid != real {
-		t.Fatalf("gc reaped = %+v (%v), want pid %d", reaped, err, real)
+	if err != nil || len(reaped) != 1 || reaped[0].Pid != want {
+		t.Fatalf("gc reaped = %+v (%v), want pid %d", reaped, err, want)
 	}
 }
 
@@ -82,7 +82,7 @@ func TestAttachWithoutOutput(t *testing.T) {
 	}
 	readUntil(t, a, id, func(b []byte) bool { return bytes.Contains(b, []byte("before")) })
 
-	if err := v.AttachWith(id, 40, 10, client.WithOutput(false)); err != nil {
+	if err := v.AttachWith(id, 40, 10, client.WithoutOutput()); err != nil {
 		t.Fatalf("attach v: %v", err)
 	}
 	// scrollback_end comes with no replay in front of it.
@@ -146,7 +146,7 @@ func TestAttachWithoutOutput(t *testing.T) {
 
 	// An exited session answers an output-less attach with its code too.
 	var ex *client.ExitedError
-	if err := v.AttachWith(id, 0, 0, client.WithOutput(false)); !errors.As(err, &ex) || ex.ExitCode != 4 {
+	if err := v.AttachWith(id, 0, 0, client.WithoutOutput()); !errors.As(err, &ex) || ex.ExitCode != 4 {
 		t.Fatalf("attach to exited = %v, want ExitedError 4", err)
 	}
 }

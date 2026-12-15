@@ -122,6 +122,12 @@ export interface CaptureOptions {
   namespace?: string;
 }
 
+/** What createSession resolves to: the session id and the child's process id (0 when the daemon reports none). */
+export interface SessionRef {
+  id: string;
+  pid: number;
+}
+
 /** Cursor position in a rendered capture; 0-based, col may equal cols. */
 export interface Cursor {
   row: number;
@@ -178,7 +184,7 @@ export class PupptyeerClient {
   newSession(opts: NewSessionOptions): Promise<string>;
 
   /** newSession resolving to the id and the child's process id (0 when the daemon reports none). */
-  createSession(opts: NewSessionOptions): Promise<{ id: string; pid: number }>;
+  createSession(opts: NewSessionOptions): Promise<SessionRef>;
 
   /**
    * Continue if alive, else create: if an alive session already holds

@@ -137,12 +137,14 @@ func newSession(srv *Server, p protocol.Message) (*session, error) {
 // rawSubs are race-free against attach/detach (which mutate them under the same
 // lock via core.Locked).
 func (s *session) onOutput(chunk []byte) {
-	if len(s.attachments) > 0 {
-		data := protocol.EncodeData(chunk)
-		for c, a := range s.attachments {
-			if a.output {
-				c.send(protocol.Message{Type: protocol.TypeOutput, Namespace: s.namespace, Session: s.id, Data: data})
+	// Encoded on first use: output-less attachments never need it.
+	var data string
+	for c, a := range s.attachments {
+		if a.output {
+			if data == "" {
+				data = protocol.EncodeData(chunk)
 			}
+			c.send(protocol.Message{Type: protocol.TypeOutput, Namespace: s.namespace, Session: s.id, Data: data})
 		}
 	}
 	for rc := range s.rawSubs {
@@ -238,10 +240,10 @@ func (s *session) info() protocol.SessionInfo {
 // attach adds c, answers the request with attached, applies the (possibly
 // shrunk) effective size, then replays the ring as output frames terminated
 // by scrollback_end, or just scrollback_end when output is false (the
-// connection still votes on size and hears exit). All under the core lock so the replay is serialised
-// against live output (see the session-type doc comment). It returns false,
-// having sent nothing, when the session has already exited: its onExit has
-// run, so c would never hear it end.
+// connection still votes on size and hears exit). All under the core lock so
+// the replay is serialised against live output (see the session-type doc
+// comment). It returns false, having sent nothing, when the session has
+// already exited: its onExit has run, so c would never hear it end.
 func (s *session) attach(c *conn, reqID, cols, rows int, output bool) bool {
 	ok := false
 	s.core.Locked(func(lc ptysession.LockedSession) {

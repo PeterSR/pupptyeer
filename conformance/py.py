@@ -235,15 +235,15 @@ os.rmdir(old_dir)
 
 # child pid
 ref_p = c.create_session("cat")
-if not ref_p["pid"] > 0:
-    fail("create pid = %r, want > 0" % ref_p["pid"])
-listed_p = [s for s in c.list_sessions() if s["id"] == ref_p["id"]]
-if not listed_p or listed_p[0].get("pid") != ref_p["pid"]:
-    fail("listed pid %r, create pid %r" % (listed_p, ref_p["pid"]))
-again2 = c.create_session("cat", requested_id=ref_p["id"], get_or_create=True)
+if not ref_p.pid > 0:
+    fail("create pid = %r, want > 0" % ref_p.pid)
+listed_p = [s for s in c.list_sessions() if s["id"] == ref_p.id]
+if not listed_p or listed_p[0].get("pid") != ref_p.pid:
+    fail("listed pid %r, create pid %r" % (listed_p, ref_p.pid))
+again2 = c.create_session("cat", requested_id=ref_p.id, get_or_create=True)
 if again2 != ref_p:
     fail("get_or_create pid %r, want %r" % (again2, ref_p))
-c.kill(ref_p["id"])
+c.kill(ref_p.id)
 
 # attach without output
 idq = c.new_session(command="cat", cols=80, rows=24)

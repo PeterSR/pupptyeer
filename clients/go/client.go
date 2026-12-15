@@ -19,7 +19,7 @@ import (
 
 // Version is the released version of this client, kept in step with the
 // pupptyeer project release (see PROTOCOL.md / git tags).
-const Version = "0.10.3"
+const Version = "0.11.0"
 
 // DefaultNamespace is the namespace a connection uses when none is given.
 // Session identity is (namespace, id): ids are unique within a namespace but
@@ -356,21 +356,26 @@ func (e *ExitedError) Error() string {
 // optional trailing namespace overrides the connection default. For a
 // session whose program has exited it returns *ExitedError.
 func (c *Client) Attach(session string, cols, rows int, ns ...string) error {
-	return c.AttachWith(session, cols, rows, AttachInNamespace(c.ns(ns...)))
+	return c.AttachWith(session, cols, rows, WithAttachNamespace(c.ns(ns...)))
 }
 
 // AttachOption tunes an AttachWith call.
 type AttachOption func(*Message)
 
-// WithOutput(false) attaches without output: the connection still counts as
+// WithoutOutput attaches without output: the connection still counts as
 // attached, votes on the size and hears exit and session_closed, but receives
 // no scrollback replay and no output frames. Use it for a control connection
 // beside AttachRaw.
-func WithOutput(output bool) AttachOption { return func(m *Message) { m.Output = &output } }
+func WithoutOutput() AttachOption {
+	return func(m *Message) {
+		off := false
+		m.Output = &off
+	}
+}
 
-// AttachInNamespace overrides the connection's default namespace for one
+// WithAttachNamespace overrides the connection's default namespace for one
 // AttachWith call; an empty ns keeps the default.
-func AttachInNamespace(ns string) AttachOption {
+func WithAttachNamespace(ns string) AttachOption {
 	return func(m *Message) {
 		if ns != "" {
 			m.Namespace = ns
