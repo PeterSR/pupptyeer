@@ -21,6 +21,13 @@ const (
 
 type winsize struct{ cols, rows int }
 
+// attachment is what an attached connection contributes: its size vote and
+// whether it wants output frames.
+type attachment struct {
+	size   winsize
+	output bool
+}
+
 // session is one supervised PTY plus the daemon's multi-client state. The PTY
 // lifecycle, ring buffer, emulator, and rendered/raw capture live in the
 // program-agnostic core (ptysession.Session); this type layers attach/detach,
@@ -50,7 +57,7 @@ type session struct {
 	scope      scopeRef
 	scopeEnded bool
 
-	attachments map[*conn]winsize
+	attachments map[*conn]attachment
 	rawSubs     map[*rawConn]struct{} // raw firehose subscribers (see raw.go)
 	// closed is set under the core lock once onExit has taken its snapshot of
 	// attachments; an attach that finds it set heard nothing and must not be
@@ -97,7 +104,7 @@ func newSession(srv *Server, p protocol.Message) (*session, error) {
 		args:        p.Args,
 		cwd:         p.Cwd,
 		created:     time.Now(),
-		attachments: make(map[*conn]winsize),
+		attachments: make(map[*conn]attachment),
 		rawSubs:     make(map[*rawConn]struct{}),
 		ready:       make(chan struct{}),
 		gone:        make(chan struct{}),
@@ -132,8 +139,10 @@ func newSession(srv *Server, p protocol.Message) (*session, error) {
 func (s *session) onOutput(chunk []byte) {
 	if len(s.attachments) > 0 {
 		data := protocol.EncodeData(chunk)
-		for c := range s.attachments {
-			c.send(protocol.Message{Type: protocol.TypeOutput, Namespace: s.namespace, Session: s.id, Data: data})
+		for c, a := range s.attachments {
+			if a.output {
+				c.send(protocol.Message{Type: protocol.TypeOutput, Namespace: s.namespace, Session: s.id, Data: data})
+			}
 		}
 	}
 	for rc := range s.rawSubs {
@@ -168,7 +177,7 @@ func (s *session) notifyClosed(exitCode int) {
 		for c := range s.attachments {
 			conns = append(conns, c)
 		}
-		s.attachments = make(map[*conn]winsize)
+		s.attachments = make(map[*conn]attachment)
 		raws = make([]*rawConn, 0, len(s.rawSubs))
 		for rc := range s.rawSubs {
 			raws = append(raws, rc)
@@ -222,16 +231,18 @@ func (s *session) info() protocol.SessionInfo {
 		Attached:     attached,
 		Alive:        s.core.Alive(),
 		Raw:          s.core.Raw(),
+		Pid:          s.core.Pid(),
 	}
 }
 
 // attach adds c, answers the request with attached, applies the (possibly
 // shrunk) effective size, then replays the ring as output frames terminated
-// by scrollback_end. All under the core lock so the replay is serialised
+// by scrollback_end, or just scrollback_end when output is false (the
+// connection still votes on size and hears exit). All under the core lock so the replay is serialised
 // against live output (see the session-type doc comment). It returns false,
 // having sent nothing, when the session has already exited: its onExit has
 // run, so c would never hear it end.
-func (s *session) attach(c *conn, reqID, cols, rows int) bool {
+func (s *session) attach(c *conn, reqID, cols, rows int, output bool) bool {
 	ok := false
 	s.core.Locked(func(lc ptysession.LockedSession) {
 		if s.closed {
@@ -240,9 +251,12 @@ func (s *session) attach(c *conn, reqID, cols, rows int) bool {
 		ok = true
 		c.send(protocol.Message{Type: protocol.TypeAttached, ID: reqID, Namespace: s.namespace, Session: s.id})
 		c.addSession(s)
-		s.attachments[c] = winsize{cols, rows}
+		s.attachments[c] = attachment{winsize{cols, rows}, output}
 		s.recomputeSizeLocked(lc)
-		snapshot := lc.Snapshot()
+		var snapshot []byte
+		if output {
+			snapshot = lc.Snapshot()
+		}
 		for i := 0; i < len(snapshot); i += ptyChunk {
 			end := i + ptyChunk
 			if end > len(snapshot) {
@@ -288,8 +302,9 @@ func (s *session) detachRaw(rc *rawConn) {
 
 func (s *session) resizeFrom(c *conn, cols, rows int) {
 	s.core.Locked(func(lc ptysession.LockedSession) {
-		if _, ok := s.attachments[c]; ok {
-			s.attachments[c] = winsize{cols, rows}
+		if a, ok := s.attachments[c]; ok {
+			a.size = winsize{cols, rows}
+			s.attachments[c] = a
 		}
 		s.recomputeSizeLocked(lc)
 	})
@@ -300,7 +315,8 @@ func (s *session) resizeFrom(c *conn, cols, rows int) {
 // retained. Caller runs inside core.Locked.
 func (s *session) recomputeSizeLocked(lc ptysession.LockedSession) {
 	cols, rows := 0, 0
-	for _, ws := range s.attachments {
+	for _, a := range s.attachments {
+		ws := a.size
 		if ws.cols > 0 && (cols == 0 || ws.cols < cols) {
 			cols = ws.cols
 		}

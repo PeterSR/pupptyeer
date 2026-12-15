@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	client "github.com/PeterSR/pupptyeer/clients/go"
@@ -391,6 +392,136 @@ func main() {
 		fail("PNG capture from a daemon without PNG support = %v, want a does-not-support error", err)
 	}
 	old.Close()
+
+	// child pid
+	refP, err := c.CreateSession("cat", nil, "", nil, 80, 24)
+	if err != nil {
+		fail("CreateSession: %v", err)
+	}
+	if refP.Pid <= 0 {
+		fail("create pid = %d, want > 0", refP.Pid)
+	}
+	ssP, _ := c.ListSessions()
+	listedPid := 0
+	for _, s := range ssP {
+		if s.ID == refP.ID {
+			listedPid = s.Pid
+		}
+	}
+	if listedPid != refP.Pid {
+		fail("listed pid %d, create pid %d", listedPid, refP.Pid)
+	}
+	again2, err := c.CreateSession("cat", nil, "", nil, 80, 24, client.WithSessionID(refP.ID), client.WithGetOrCreate())
+	if err != nil || again2.ID != refP.ID || again2.Pid != refP.Pid {
+		fail("get_or_create pid = %+v (%v), want %+v", again2, err, refP)
+	}
+	if err := c.Kill(refP.ID); err != nil {
+		fail("kill(pid): %v", err)
+	}
+
+	// attach without output
+	idq, err := c.NewSession("cat", nil, "", nil, 80, 24)
+	if err != nil {
+		fail("new_session(idq): %v", err)
+	}
+	w, err := client.Dial(sock)
+	if err != nil {
+		fail("dial(w): %v", err)
+	}
+	defer w.Close()
+	if err := w.Attach(idq, 80, 24); err != nil {
+		fail("attach(w): %v", err)
+	}
+	if err := w.WritePane(idq, []byte(marker+"-1\n")); err != nil {
+		fail("write(w): %v", err)
+	}
+	if !waitOutput(w, idq, marker+"-1", 3*time.Second) {
+		fail("w did not hear the first marker")
+	}
+	v, err := client.Dial(sock)
+	if err != nil {
+		fail("dial(v): %v", err)
+	}
+	defer v.Close()
+	var vmu sync.Mutex
+	vTypes := map[string]int{}
+	vExit := -1
+	go func() {
+		for m := range v.Events() {
+			vmu.Lock()
+			vTypes[m.Type]++
+			if m.Type == "exit" && m.ExitCode != nil {
+				vExit = *m.ExitCode
+			}
+			vmu.Unlock()
+		}
+	}()
+	vSaw := func(typ string) int {
+		vmu.Lock()
+		defer vmu.Unlock()
+		return vTypes[typ]
+	}
+	waitV := func(typ string, d time.Duration) bool {
+		end := time.Now().Add(d)
+		for time.Now().Before(end) {
+			if vSaw(typ) > 0 {
+				return true
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		return false
+	}
+	if err := v.AttachWith(idq, 40, 10, client.WithOutput(false)); err != nil {
+		fail("attach(v, no output): %v", err)
+	}
+	if !waitV("scrollback_end", 3*time.Second) {
+		fail("v got no scrollback_end")
+	}
+	if err := w.WritePane(idq, []byte(marker+"-2\n")); err != nil {
+		fail("write(w 2): %v", err)
+	}
+	if !waitOutput(w, idq, marker+"-2", 3*time.Second) {
+		fail("w did not hear the second marker")
+	}
+	time.Sleep(300 * time.Millisecond)
+	if n := vSaw("output"); n != 0 {
+		fail("output-less attach received %d output frames", n)
+	}
+	ssQ, _ := c.ListSessions()
+	for _, s := range ssQ {
+		if s.ID == idq && s.Attached != 2 {
+			fail("attached = %d, want 2", s.Attached)
+		}
+	}
+	if scr, err := c.CaptureScreen(idq, client.WithSettle(200), client.WithTimeout(2000)); err != nil || scr.Cols != 40 || scr.Rows != 10 {
+		fail("capture after output-less attach = %+v (%v), want 40x10", scr, err)
+	}
+	if err := v.Resize(idq, 30, 8); err != nil {
+		fail("resize(v): %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if scr, err := c.CaptureScreen(idq, client.WithSettle(200), client.WithTimeout(2000)); err != nil || scr.Cols != 30 || scr.Rows != 8 {
+		fail("capture after output-less resize = %+v (%v), want 30x8", scr, err)
+	}
+	ide, err := c.NewSession("sh", []string{"-c", "sleep 1; exit 3"}, "", nil, 80, 24)
+	if err != nil {
+		fail("new_session(ide): %v", err)
+	}
+	if err := v.AttachWith(ide, 0, 0, client.WithOutput(false)); err != nil {
+		fail("attach(v, ide): %v", err)
+	}
+	if !waitV("session_closed", 5*time.Second) {
+		fail("output-less attach did not hear session_closed")
+	}
+	vmu.Lock()
+	gotExit := vExit
+	vmu.Unlock()
+	if gotExit != 3 {
+		fail("output-less attach heard exit %d, want 3", gotExit)
+	}
+	if err := c.Kill(idq); err != nil {
+		fail("kill(idq): %v", err)
+	}
 
 	fmt.Println("OK go")
 }

@@ -251,10 +251,24 @@ func InNamespace(ns string) SessionOption {
 	}
 }
 
+// SessionRef is what a create returns: the session id and the child's pid
+// (0 when the daemon reports none, for instance an older daemon).
+type SessionRef struct {
+	ID  string
+	Pid int
+}
+
 // NewSession spawns command in a fresh PTY and returns its session id. The
 // session is created in the connection's default namespace unless InNamespace
-// overrides it.
+// overrides it. CreateSession also returns the child's pid.
 func (c *Client) NewSession(command string, args []string, cwd string, env map[string]string, cols, rows int, opts ...SessionOption) (string, error) {
+	ref, err := c.CreateSession(command, args, cwd, env, cols, rows, opts...)
+	return ref.ID, err
+}
+
+// CreateSession is NewSession returning the child's pid as well. With
+// WithGetOrCreate on an existing session it is that session's pid.
+func (c *Client) CreateSession(command string, args []string, cwd string, env map[string]string, cols, rows int, opts ...SessionOption) (SessionRef, error) {
 	m := Message{
 		Type: TypeNewSession, Namespace: c.namespace, Command: command, Args: args,
 		Cwd: cwd, Env: env, Cols: cols, Rows: rows,
@@ -264,9 +278,9 @@ func (c *Client) NewSession(command string, args []string, cwd string, env map[s
 	}
 	reply, err := c.call(m)
 	if err != nil {
-		return "", err
+		return SessionRef{}, err
 	}
-	return reply.Session, nil
+	return SessionRef{ID: reply.Session, Pid: reply.Pid}, nil
 }
 
 // EnsureSession attaches to the semantics of "continue if alive, else create":
@@ -342,7 +356,35 @@ func (e *ExitedError) Error() string {
 // optional trailing namespace overrides the connection default. For a
 // session whose program has exited it returns *ExitedError.
 func (c *Client) Attach(session string, cols, rows int, ns ...string) error {
-	reply, err := c.call(Message{Type: TypeAttach, Namespace: c.ns(ns...), Session: session, Cols: cols, Rows: rows})
+	return c.AttachWith(session, cols, rows, AttachInNamespace(c.ns(ns...)))
+}
+
+// AttachOption tunes an AttachWith call.
+type AttachOption func(*Message)
+
+// WithOutput(false) attaches without output: the connection still counts as
+// attached, votes on the size and hears exit and session_closed, but receives
+// no scrollback replay and no output frames. Use it for a control connection
+// beside AttachRaw.
+func WithOutput(output bool) AttachOption { return func(m *Message) { m.Output = &output } }
+
+// AttachInNamespace overrides the connection's default namespace for one
+// AttachWith call; an empty ns keeps the default.
+func AttachInNamespace(ns string) AttachOption {
+	return func(m *Message) {
+		if ns != "" {
+			m.Namespace = ns
+		}
+	}
+}
+
+// AttachWith is Attach with options.
+func (c *Client) AttachWith(session string, cols, rows int, opts ...AttachOption) error {
+	m := Message{Type: TypeAttach, Namespace: c.namespace, Session: session, Cols: cols, Rows: rows}
+	for _, o := range opts {
+		o(&m)
+	}
+	reply, err := c.call(m)
 	if err != nil && reply.ExitCode != nil {
 		return &ExitedError{Session: session, ExitCode: *reply.ExitCode}
 	}

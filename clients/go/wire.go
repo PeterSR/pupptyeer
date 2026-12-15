@@ -71,6 +71,12 @@ type Message struct {
 	RequestedID string `json:"requested_id,omitempty"`
 	GetOrCreate bool   `json:"get_or_create,omitempty"`
 
+	// attach: nil or true streams output; false attaches without it.
+	Output *bool `json:"output,omitempty"`
+
+	// ok reply to new_session: the session child's process id.
+	Pid int `json:"pid,omitempty"`
+
 	// gc
 	MaxIdleSeconds int `json:"max_idle_seconds,omitempty"`
 
@@ -121,6 +127,7 @@ type SessionInfo struct {
 	Attached     int      `json:"attached"`
 	Alive        bool     `json:"alive"`
 	Raw          bool     `json:"raw,omitempty"` // created with raw:true (no terminal emulator)
+	Pid          int      `json:"pid,omitempty"` // the child's process id
 }
 
 // EncodeData base64-encodes raw bytes for the `data` field.

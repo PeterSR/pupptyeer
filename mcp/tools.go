@@ -101,11 +101,16 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 			if a.Namespace != "" {
 				opts = append(opts, client.InNamespace(a.Namespace))
 			}
-			id, err := c.NewSession(a.Command, a.Args, a.Cwd, a.Env, a.Cols, a.Rows, opts...)
+			ref, err := c.CreateSession(a.Command, a.Args, a.Cwd, a.Env, a.Cols, a.Rows, opts...)
 			if err != nil {
 				return mcp.NewToolResultErrorf("%v", err), nil
 			}
-			return mcp.NewToolResultText(id), nil
+			// The id stays the first text on its own, for callers that read just it.
+			res := mcp.NewToolResultText(ref.ID)
+			if ref.Pid > 0 {
+				res.Content = append(res.Content, mcp.NewTextContent(fmt.Sprintf("pid %d", ref.Pid)))
+			}
+			return res, nil
 		})
 
 	s.AddTool(
