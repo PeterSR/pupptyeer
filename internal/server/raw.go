@@ -34,10 +34,12 @@ func RawSocketPath(ndjsonSocket string) string { return ndjsonSocket + ".raw" }
 // EOF in either direction tears the pipe down. The session keeps running (a raw
 // client disconnect is a detach, not a kill), exactly like an NDJSON attach.
 
-// rawQueue bounds a raw subscriber's pending-write buffer in chunks. A raw
-// client that can't keep up is dropped rather than stalling the PTY read loop
-// or other subscribers - the same backpressure decision as the NDJSON path.
-const rawQueue = 64
+// rawQueueBytes bounds a raw subscriber's queued, unwritten output in bytes.
+// A raw client that falls further behind is dropped rather than stalling the
+// PTY read loop or other subscribers - the same backpressure decision as the
+// NDJSON path. Bytes, not chunks: a chunk count drops a reader that keeps up
+// when the program writes bursts faster than one drain pass.
+const rawQueueBytes = 8 << 20
 
 // rawDrainTimeout bounds how long a finishing raw connection may spend
 // delivering what was queued, and then waiting for the client to hang up. A
@@ -49,36 +51,77 @@ var rawDrainTimeout = time.Second
 // and drained to the socket by a writer goroutine.
 type rawConn struct {
 	nc   net.Conn
-	out  chan []byte
-	done chan struct{} // closed by shutdown: close now, discard what is queued
-	fin  chan struct{} // closed by finish: write what is queued, then close
-	eof  chan struct{} // closed when the input half has ended
-	once sync.Once
-	finO sync.Once
-	eofO sync.Once
+	mu   sync.Mutex // guards q and queued
+	q    [][]byte
+	wake chan struct{} // cap 1: the queue went non-empty
+	// queued counts bytes in q plus the chunk being written, so the budget
+	// covers everything not yet fully written.
+	queued int
+	done   chan struct{} // closed by shutdown: close now, discard what is queued
+	fin    chan struct{} // closed by finish: write what is queued, then close
+	eof    chan struct{} // closed when the input half has ended
+	once   sync.Once
+	finO   sync.Once
+	eofO   sync.Once
 	// drainFor is rawDrainTimeout as of the connection's start.
 	drainFor time.Duration
 }
 
 func newRawConn(nc net.Conn) *rawConn {
 	return &rawConn{
-		nc: nc, out: make(chan []byte, rawQueue),
+		nc: nc, wake: make(chan struct{}, 1),
 		done: make(chan struct{}), fin: make(chan struct{}), eof: make(chan struct{}), drainFor: rawDrainTimeout,
 	}
 }
 
-// enqueue queues a chunk for the writer. Non-blocking: a full queue means the
-// client is too slow, so it is dropped. The chunk is the read loop's immutable
-// per-iteration copy, shared read-only across all subscribers (zero-copy).
-// The drop is synchronous so the writer, which stops at once, can never write
-// a later chunk after a dropped one and leave a hole in the stream.
+// enqueue queues a chunk for the writer. Non-blocking: output that would take
+// the queued bytes past rawQueueBytes means the client is too slow, so it is
+// dropped. The chunk is the read loop's immutable per-iteration copy, shared
+// read-only across all subscribers (zero-copy). The drop is synchronous so the
+// writer, which stops at once, can never write a later chunk after a dropped
+// one and leave a hole in the stream.
 func (rc *rawConn) enqueue(b []byte) {
 	select {
-	case rc.out <- b:
 	case <-rc.done:
+		return
 	default:
-		rc.shutdown()
 	}
+	rc.mu.Lock()
+	if rc.queued+len(b) > rawQueueBytes {
+		rc.mu.Unlock()
+		rc.shutdown()
+		return
+	}
+	rc.q = append(rc.q, b)
+	rc.queued += len(b)
+	rc.mu.Unlock()
+	select {
+	case rc.wake <- struct{}{}:
+	default:
+	}
+}
+
+// next pops the oldest queued chunk. Its bytes stay counted until wrote.
+func (rc *rawConn) next() ([]byte, bool) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if len(rc.q) == 0 {
+		return nil, false
+	}
+	b := rc.q[0]
+	rc.q[0] = nil
+	rc.q = rc.q[1:]
+	if len(rc.q) == 0 {
+		rc.q = nil // let a burst's backing array go
+	}
+	return b, true
+}
+
+// wrote releases a written chunk's bytes from the budget.
+func (rc *rawConn) wrote(n int) {
+	rc.mu.Lock()
+	rc.queued -= n
+	rc.mu.Unlock()
 }
 
 func (rc *rawConn) writeLoop() {
@@ -88,12 +131,16 @@ func (rc *rawConn) writeLoop() {
 			return
 		default:
 		}
-		select {
-		case b := <-rc.out:
+		if b, ok := rc.next(); ok {
 			if _, err := rc.nc.Write(b); err != nil {
 				rc.shutdown()
 				return
 			}
+			rc.wrote(len(b))
+			continue
+		}
+		select {
+		case <-rc.wake:
 		case <-rc.done:
 			return
 		case <-rc.fin:
@@ -111,17 +158,19 @@ func (rc *rawConn) writeLoop() {
 func (rc *rawConn) drain() {
 	for {
 		select {
-		case b := <-rc.out:
-			if _, err := rc.nc.Write(b); err != nil {
-				rc.shutdown()
-				return
-			}
-			continue
 		case <-rc.done:
 			return
 		default:
 		}
-		break
+		b, ok := rc.next()
+		if !ok {
+			break
+		}
+		if _, err := rc.nc.Write(b); err != nil {
+			rc.shutdown()
+			return
+		}
+		rc.wrote(len(b))
 	}
 	cw, ok := rc.nc.(interface{ CloseWrite() error })
 	if !ok {

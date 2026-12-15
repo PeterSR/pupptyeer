@@ -22,6 +22,7 @@ base64-encoded in the `data` field (so newlines/control bytes never break framin
 | capture settle default timeout | 5 s |
 | exit retention | 1 h, at most 1024 sessions (oldest dropped first) |
 | exit output tail | 64 KiB |
+| raw subscriber queue | 8 MiB of unwritten output |
 | shutdown grace (SIGHUP to SIGKILL) | 5 s |
 | shutdown wait for a create under way (also the budget for placing one new session in a scope) | 2 s |
 | shutdown scope kill (all scopes together) | 2 s |
@@ -128,7 +129,8 @@ taking the tail plus EOF for a live stream it should redial; such a client fails
 non-`OK` status. A client that reads the tail is bounded: it is at most 64 KiB, then EOF. The Go
 client's `AttachRaw` returns an `*ExitedError` carrying the code and the tail, like `Attach`. Input
 written to an exited session's raw connection is discarded. Backpressure matches the NDJSON path: a
-raw client that can't keep up is dropped at once, with nothing after the chunk it missed ever written, never
+raw client that can't keep up, one with more than the *raw subscriber queue* (8 MiB) of output queued and
+unwritten, is dropped at once, with nothing after the chunk it missed ever written, never
 stalling the PTY or other clients. A client dropped that way sees a plain EOF, like a session that
 ended; the NDJSON connection tells the two apart, since the session is still live (listed, and
 `attach` does not answer exited).

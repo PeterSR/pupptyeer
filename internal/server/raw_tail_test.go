@@ -103,7 +103,7 @@ func TestRawFinishDrainsQueuedBurst(t *testing.T) {
 	rc := newRawConn(sc)
 	t.Cleanup(rc.shutdown)
 	var want []byte
-	for _, b := range numbered(rawQueue, 1024) {
+	for _, b := range numbered(64, 1024) {
 		rc.enqueue(b)
 		want = append(want, b...)
 	}
@@ -123,7 +123,7 @@ func TestRawDrainBoundedForNonReadingClient(t *testing.T) {
 	t.Cleanup(rc.shutdown)
 	go rc.writeLoop()
 	// More than a socket buffer holds, so the writer blocks.
-	for _, b := range numbered(rawQueue, 32*1024) {
+	for _, b := range numbered(64, 32*1024) {
 		rc.enqueue(b)
 	}
 	start := time.Now()
@@ -142,7 +142,9 @@ func TestRawSlowClientDropLeavesNoHole(t *testing.T) {
 	sc, cc := unixPair(t)
 	rc := newRawConn(sc)
 	t.Cleanup(rc.shutdown)
-	chunks := numbered(rawQueue+3, 512)
+	const size = 512 << 10
+	fit := rawQueueBytes / size
+	chunks := numbered(fit+3, size)
 	for _, b := range chunks {
 		rc.enqueue(b)
 	}
@@ -155,12 +157,108 @@ func TestRawSlowClientDropLeavesNoHole(t *testing.T) {
 	go rc.writeLoop()
 	got, _ := readAllWithin(t, cc, 5*time.Second)
 	var prefix []byte
-	for _, b := range chunks[:rawQueue] {
+	for _, b := range chunks[:fit] {
 		prefix = append(prefix, b...)
 	}
 	if !bytes.HasPrefix(prefix, got) {
 		t.Fatalf("stream has a hole: %d bytes read are not a prefix of what was queued", len(got))
 	}
+}
+
+// Many small chunks are bounded by bytes, not by count.
+func TestRawSmallChunksFitTheByteBudget(t *testing.T) {
+	sc, _ := unixPair(t)
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	for i := 0; i < rawQueueBytes/16; i++ {
+		rc.enqueue(make([]byte, 16))
+	}
+	select {
+	case <-rc.done:
+		t.Fatal("dropped with the byte budget not yet used")
+	default:
+	}
+	rc.enqueue([]byte{0})
+	select {
+	case <-rc.done:
+	default:
+		t.Fatal("not dropped once the budget was exceeded")
+	}
+}
+
+// A reader that keeps up with a program writing large bursts is never dropped.
+func TestRawTightReaderSurvivesLargeBursts(t *testing.T) {
+	_, sock, c := rawTestServer(t)
+	const burst, count = 2 << 20, 30
+	id, err := c.NewSession("sh", []string{"-c",
+		fmt.Sprintf("sleep 0.3; dd if=/dev/zero bs=%d count=%d iflag=fullblock 2>/dev/null", burst, count)},
+		"", nil, 80, 24, client.WithRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, line := rawHandshake(t, sock, id)
+	if line != "OK\n" {
+		t.Fatalf("handshake %q", line)
+	}
+	n, err := io.Copy(io.Discard, readDeadline{nc, time.Now().Add(30 * time.Second)})
+	if err != nil || n != burst*count {
+		t.Fatalf("read %d of %d bytes, err %v: the reader that kept up was dropped", n, burst*count, err)
+	}
+}
+
+// Output that is queued while the reader lags, but fits the byte budget, is
+// all delivered: 6 MiB is far past 64 chunks of 32 KiB, well under 8 MiB.
+func TestRawLaggingReaderWithinBudgetKept(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	const total = 6 << 20
+	id, err := c.NewSession("sh", []string{"-c",
+		fmt.Sprintf("sleep 0.3; dd if=/dev/zero bs=%d count=3 iflag=fullblock 2>/dev/null", total/3)},
+		"", nil, 80, 24, client.WithRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, line := rawHandshake(t, sock, id)
+	if line != "OK\n" {
+		t.Fatalf("handshake %q", line)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	n, err := io.Copy(io.Discard, readDeadline{nc, time.Now().Add(30 * time.Second)})
+	if err != nil || n != total {
+		t.Fatalf("read %d of %d bytes, err %v", n, total, err)
+	}
+}
+
+// A reader that stops reading is dropped once more than the budget is queued,
+// and the program still finishes.
+func TestRawStalledReaderDroppedOverBudget(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	const total = 24 << 20
+	id, err := c.NewSession("sh", []string{"-c",
+		fmt.Sprintf("sleep 0.3; dd if=/dev/zero bs=1048576 count=%d iflag=fullblock 2>/dev/null", total>>20)},
+		"", nil, 80, 24, client.WithRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, line := rawHandshake(t, sock, id)
+	if line != "OK\n" {
+		t.Fatalf("handshake %q", line)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	n, _ := io.Copy(io.Discard, readDeadline{nc, time.Now().Add(10 * time.Second)})
+	if n >= total {
+		t.Fatalf("read %d bytes of %d: the stalled reader was not dropped", n, total)
+	}
+}
+
+// readDeadline gives io.Copy an overall deadline.
+type readDeadline struct {
+	nc net.Conn
+	at time.Time
+}
+
+func (r readDeadline) Read(p []byte) (int, error) {
+	_ = r.nc.SetReadDeadline(r.at)
+	return r.nc.Read(p)
 }
 
 func TestRawExitWindowGetsReplayThenEOF(t *testing.T) {
