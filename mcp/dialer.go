@@ -52,7 +52,8 @@ func sanitizeToken(s string) string {
 // daemonDialer lazily dials the daemon and reuses the connection across
 // tool calls. A failed dial is NOT cached: each call retries until one
 // succeeds, so an MCP process started before the daemon recovers once the
-// daemon comes up.
+// daemon comes up. A connection that has since closed (a daemon restart, a
+// dropped line) is dialled afresh rather than reused for good.
 type daemonDialer struct {
 	sock string
 	mu   sync.Mutex
@@ -65,7 +66,12 @@ func (d *daemonDialer) get() (*client.Client, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cl != nil {
-		return d.cl, nil
+		select {
+		case <-d.cl.Done():
+			d.cl = nil
+		default:
+			return d.cl, nil
+		}
 	}
 	cl, err := client.Dial(d.sock)
 	if err != nil {

@@ -23,6 +23,9 @@ type Pty interface {
 	// Resize sets the terminal window size. The program inside the PTY
 	// reads this (SIGWINCH on Unix) and re-renders to the new size.
 	Resize(cols, rows uint16) error
+	// ForegroundGroup is the process group in the terminal's foreground, or
+	// 0 when it cannot be read (always 0 on Windows, which has none).
+	ForegroundGroup() int
 }
 
 // Start spawns cmd in a new PTY of the given size and returns the master.

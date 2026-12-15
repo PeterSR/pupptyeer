@@ -63,6 +63,7 @@ pupptyeer daemon uninstall                   # stop + remove
 ./bin/pupptyeer ctl capture <id>             # raw scrollback bytes (ANSI included)
 ./bin/pupptyeer ctl capture --render <id>    # rendered visible screen (escape codes applied, one line per row)
 ./bin/pupptyeer ctl capture --render --settle 200 <id>  # wait for the screen to go quiet (200ms), then render
+./bin/pupptyeer ctl capture --png screen.png <id>  # the rendered screen as a PNG image (`-` writes to stdout)
 ./bin/pupptyeer ctl attach <id>              # interactive: stdin forwarded, resize propagated, Ctrl-\ detaches
 ./bin/pupptyeer ctl attach -r <id>           # read-only output stream (auto when stdin isn't a tty)
 ./bin/pupptyeer ctl expect --regex 'DONE' --timeout 10m <id>   # block (no polling) until output matches, then exit 0
@@ -133,6 +134,90 @@ Passing the environment over the socket also keeps it out of the child's argv, w
 `env -i NAME=VALUE... command` workaround would leave it for any local user to read in `ps`.
 
 A session that has a `cwd` shows it in `ctl list`.
+
+### Session lifetime
+
+A session ends when its program exits, on `ctl kill` or `ctl gc`, or when the daemon stops. A
+program that exits on its own has its exit code kept for an hour: `ctl attach` then prints
+`[session exited: code N]`, `ctl expect --exit` prints `exit code=N`, and the client libraries raise
+a distinct "exited" error carrying the code. A session that is simply not found was killed, reaped,
+or lost to a daemon restart.
+
+A program a signal killed (including the system's out-of-memory kill) exits with 128 plus the signal
+number, as a shell reports it: 143 for SIGTERM.
+
+Stopping the daemon (a reboot, `daemon stop`, an upgrade) ends sessions the way closing their
+terminal windows would: SIGHUP, up to 5 seconds for the programs to exit their own way, then SIGKILL
+for whatever is left. What "whatever is left" covers depends on the platform:
+
+- Linux: every process in the session's own process-group and terminal session, so background jobs
+  go too, even ones in a process group of their own or one that ignored the hangup.
+- macOS and other Unix: the terminal's foreground process group and the program's own group. A job
+  the shell put in a process group of its own (job control in an interactive shell) survives.
+- Windows: only the direct child.
+
+`ctl kill` and `ctl gc` end a session with that same SIGKILL step, so a background job holding the
+terminal cannot keep them waiting: they return within 4 seconds at worst, and the session is gone
+from the list. A process that escaped every group, session and scope (it called `setsid` and was
+moved out) and still holds the terminal may outlive the session.
+
+### Process tree and memory (Linux)
+
+Under a systemd user manager (the usual case with `daemon install`) each session runs in a scope of
+its own, grouped per namespace:
+
+```
+pupptyeer.slice                              every session
+└─ pupptyeer-<namespace>.slice               one per namespace
+   └─ pupptyeer-<namespace>-<id>.scope       one per session
+```
+
+Dashes and slashes in a namespace or id are escaped (`my-app` becomes `my\x2dapp`), so they never
+add a level. This keeps systemd-oomd, which kills the single worst cgroup when the user session runs
+out of memory, from taking the daemon and every session with it: the candidate is the one runaway
+session. It also lets you budget sessions together or per namespace, and see what each one uses:
+
+```sh
+systemctl --user set-property pupptyeer.slice MemoryHigh=8G TasksMax=4096
+systemctl --user set-property 'pupptyeer-my\x2dapp.slice' MemoryMax=2G
+systemd-cgtop --user
+```
+
+Because sessions are in their own scopes, limits set on `pupptyeer.service` (a drop-in with
+`TasksMax=`, `MemoryHigh=` or `MemoryMax=`) no longer cover them, only the daemon itself. Put them
+on `pupptyeer.slice` instead, which holds every session:
+
+```sh
+systemctl --user set-property pupptyeer.slice TasksMax=4096 MemoryHigh=8G MemoryMax=12G
+```
+
+A program in a session can leave a job that survives it (`nohup`), as closing a terminal window
+would. Its scope then stays, and a session created with the same id meanwhile gets the next one,
+`pupptyeer-<namespace>-<id>-2.scope`, `-3`, and so on. When systemd stops a scope itself (logout,
+reboot) it sends SIGHUP and waits 5 seconds before SIGKILL, like the daemon does. A scope and a
+namespace slice with nothing left in them are stopped when their session ends (cgroup v2 only; on
+v1 or hybrid hierarchies they are left for systemd). On pure cgroup v1 (no `0::` line in
+`/proc/self/cgroup`) the daemon also cannot tell which processes are a session's own, so sweeping
+stragglers into the scope and the per-process kills after the program was reaped do nothing (the
+scope-wide SIGKILL when a session is killed still works). A slice with anything running in it is
+never stopped. The daemon only ever stops its own sessions' scopes and namespaces' slices, so one that
+empties later (such a job finally exited) or that a crashed daemon left stays until the next
+session in that namespace ends. Empty slices are harmless, and
+`systemctl --user stop 'pupptyeer-*.slice'` removes them, but only when no daemon is running. A
+narrow race remains between two daemons using the same namespace: one can stop the empty slice in
+the instant the other starts a session in it.
+
+Scopes live outside the daemon's own cgroup, so when the daemon runs as a systemd service (the
+`daemon install` case) each scope is bound to that service: if the service stops or crashes,
+systemd stops the scopes too, after the service, so a normal stop still gives programs the
+daemon's own hangup first. A daemon started in a terminal adds no such binding, and leftover scopes
+are never killed at startup, since another daemon may own them.
+
+Without a user manager (another init) sessions stay in the daemon's cgroup, with one warning per
+failed placement; with no user bus at all, as in a container, silently. Set
+`PUPPTYEER_SYSTEMD_SCOPES=0` in the daemon's environment to keep them there on purpose (the Docker
+image does). `daemon install` copies it, like `PUPPTYEER_SOCK` and `PUPPTYEER_CONFIG`, into the
+service.
 
 ## Docker
 
@@ -237,8 +322,14 @@ maintains one live terminal emulator per session and returns the **rendered visi
 authoritative grid of `cols`×`rows`, the cursor, and whether the program is on the alternate screen
 buffer - so clients never have to embed their own emulator to read a TUI. Either mode accepts
 `settle_ms` to hold the reply until the PTY has been quiet for that long (the reliable way to read a
-screen after sending input). Rendering reports *what is on the screen*, never what it means; any
-interpretation belongs in the layer above.
+screen after sending input). With `render` and `format: "png"` the same screen comes back as a PNG
+image (colours, bold, reverse video and the cursor included), drawn in the bundled Go Mono fonts
+with no external dependency; a character the font lacks shows as its missing-glyph box. A grid above
+500 columns or 200 rows is refused, and so is a screen whose PNG would not fit one protocol line
+(1 MiB, reached by a very colourful screen of about 130 columns by 45 rows), and PNG capture against
+a daemon too old to know it.
+Rendering reports *what is on the screen*, never what it means; any interpretation belongs in the
+layer above.
 
 ## Waiting on a session (`ctl expect`)
 
@@ -289,11 +380,12 @@ features. See [`PROTOCOL.md`](PROTOCOL.md) for the handshake.
 `pupptyeer-mcp` is a separate binary and Go module that exposes the daemon's verbs as MCP tools. It
 depends only on the Go client and reaches the daemon over the socket, so the daemon never inherits
 the MCP, HTTP, or OAuth dependencies. Its `read_screen` tool returns the rendered visible grid by
-default (set `render=false` for raw scrollback) and accepts `settle_ms`, so an agent can send input
-and then read a settled screen. It serves **stdio** (the default) or **Streamable HTTP**. The
-HTTP transport offers three auth modes: loopback-only with no token, a static bearer token
-(`-auth token`), or an OAuth 2.1 resource server (`-auth oauth`) that validates an external
-identity provider's bearer JWTs and publishes RFC 9728 protected-resource metadata.
+default (set `render=false` for raw scrollback, or `format=png` for the screen as an image) and
+accepts `settle_ms`, so an agent can send input and then read a settled screen. It serves **stdio**
+(the default) or **Streamable HTTP**. The HTTP transport offers three auth modes: loopback-only with
+no token, a static bearer token (`-auth token`), or an OAuth 2.1 resource server (`-auth oauth`)
+that validates an external identity provider's bearer JWTs and publishes RFC 9728 protected-resource
+metadata.
 
 ## Layout
 

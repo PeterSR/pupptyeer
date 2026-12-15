@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Conformance runner (Python) - implements conformance/scenario.md."""
+import json
 import os
+import socket
+import struct
 import sys
+import tempfile
+import threading
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "clients", "python"))
-from pupptyeer_client import PupptyeerClient  # noqa: E402
+from pupptyeer_client import PupptyeerClient, SessionExited  # noqa: E402
 
 
 def fail(msg):
@@ -161,6 +166,72 @@ if any(s["id"] == def_id for s in c.list_sessions(namespace=ns_b)):
     fail("default session leaked into nsB list")
 c.kill(dup, namespace=ns_b)
 c.kill(def_id)
+
+# exited vs lost: an exited program's code is kept for a later attach; a
+# killed session is simply not found.
+ex_id = "exit-" + marker.decode()
+c.new_session(command="sh", args=["-c", "exit 7"], cols=80, rows=24, requested_id=ex_id)
+deadline = time.time() + 2
+while time.time() < deadline and any(s["id"] == ex_id for s in c.list_sessions()):
+    time.sleep(0.04)
+try:
+    c.attach(ex_id)
+    fail("attach to an exited session succeeded")
+except SessionExited as e:
+    if e.exit_code != 7:
+        fail("exited session code %d, want 7" % e.exit_code)
+try:
+    c.attach(sid)
+    fail("attach to a killed session succeeded")
+except SessionExited:
+    fail("a killed session reported an exit")
+except RuntimeError as e:
+    if "not found" not in str(e):
+        fail("attach to a killed session: %s" % e)
+
+# PNG capture: a red-background cell renders to a real image, wider than tall at 80x24.
+id_png = c.new_session(command="sh", args=["-c", "printf '\\033[41mX\\033[0m'; sleep 2"],
+                       cols=80, rows=24)
+png = c.capture_screen_png(id_png, settle_ms=200, timeout_ms=2000)
+if len(png) < 24 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+    fail("PNG capture does not start with the PNG signature")
+png_w, png_h = struct.unpack(">II", png[16:24])
+if png_w == 0 or png_h == 0 or png_w <= png_h:
+    fail("PNG size %dx%d, want width > height > 0" % (png_w, png_h))
+c.kill(id_png)
+
+# A daemon that predates PNG capture ignores `format` and answers a plain rendered screen:
+# the client must refuse it, not return an empty image.
+old_dir = tempfile.mkdtemp()
+old_path = os.path.join(old_dir, "old.sock")
+old_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+old_srv.bind(old_path)
+old_srv.listen(1)
+
+
+def old_daemon():
+    conn, _ = old_srv.accept()
+    f = conn.makefile("rwb")
+    for line in f:
+        req = json.loads(line)
+        reply = {"type": "capture", "id": req["id"], "session": req.get("session", ""),
+                 "cols": 2, "rows": 1, "lines": ["hi"]}
+        f.write((json.dumps(reply) + "\n").encode())
+        f.flush()
+
+
+threading.Thread(target=old_daemon, daemon=True).start()
+old = PupptyeerClient.connect(old_path)
+try:
+    old.capture_screen_png("s")
+    fail("PNG capture from a daemon without PNG support succeeded")
+except RuntimeError as e:
+    if "does not support PNG capture" not in str(e):
+        fail("PNG capture from an old daemon: %s" % e)
+old.close()
+old_srv.close()
+os.unlink(old_path)
+os.rmdir(old_dir)
 
 c.close()
 b.close()

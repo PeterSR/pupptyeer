@@ -135,6 +135,10 @@ func (c *Client) ns(override ...string) string {
 // not drain it.
 func (c *Client) Events() <-chan Message { return c.events }
 
+// Done is closed once the connection has ended, from either side, after which
+// every call fails.
+func (c *Client) Done() <-chan struct{} { return c.closed }
+
 // Close closes the connection.
 func (c *Client) Close() error {
 	c.once.Do(func() { close(c.closed); _ = c.nc.Close() })
@@ -320,11 +324,28 @@ func (c *Client) listSessions(m Message) ([]SessionInfo, error) {
 	return reply.Sessions, nil
 }
 
+// ExitedError is what Attach returns for a session whose program has
+// exited (within the daemon's exit retention window). A plain "session not
+// found" error instead means the session is lost: it never existed, was
+// killed, or the daemon restarted.
+type ExitedError struct {
+	Session  string
+	ExitCode int
+}
+
+func (e *ExitedError) Error() string {
+	return fmt.Sprintf("session %s exited with code %d", e.Session, e.ExitCode)
+}
+
 // Attach subscribes this connection to session's live output (delivered
 // on Events). cols/rows is this client's desired size (0 = don't vote). An
-// optional trailing namespace overrides the connection default.
+// optional trailing namespace overrides the connection default. For a
+// session whose program has exited it returns *ExitedError.
 func (c *Client) Attach(session string, cols, rows int, ns ...string) error {
-	_, err := c.call(Message{Type: TypeAttach, Namespace: c.ns(ns...), Session: session, Cols: cols, Rows: rows})
+	reply, err := c.call(Message{Type: TypeAttach, Namespace: c.ns(ns...), Session: session, Cols: cols, Rows: rows})
+	if err != nil && reply.ExitCode != nil {
+		return &ExitedError{Session: session, ExitCode: *reply.ExitCode}
+	}
 	return err
 }
 
@@ -455,6 +476,26 @@ func (c *Client) CaptureScreen(session string, opts ...CaptureOption) (*Screen, 
 		scr.Cursor = *reply.Cursor
 	}
 	return scr, nil
+}
+
+// CaptureScreenPNG returns the rendered screen drawn as PNG image bytes
+// (a fixed cell size, so the image is cols*cellW by rows*cellH pixels).
+// With WithSettle, it first waits for the screen to go quiet. Errors on a
+// raw session, like CaptureScreen.
+func (c *Client) CaptureScreenPNG(session string, opts ...CaptureOption) ([]byte, error) {
+	m := Message{Type: TypeCapturePane, Namespace: c.namespace, Session: session, Render: true, Format: "png"}
+	for _, o := range opts {
+		o(&m)
+	}
+	reply, err := c.call(m)
+	if err != nil {
+		return nil, err
+	}
+	// An older daemon ignores format and answers a rendered screen.
+	if reply.Format != "png" || reply.Data == "" {
+		return nil, errors.New("daemon does not support PNG capture")
+	}
+	return DecodeData(reply.Data)
 }
 
 // Resize updates this client's desired size for the session (effective

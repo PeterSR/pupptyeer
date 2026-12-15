@@ -83,6 +83,9 @@ type Message struct {
 	SettleMs  int  `json:"settle_ms,omitempty"`  // hold reply until PTY quiet for this long
 	TimeoutMs int  `json:"timeout_ms,omitempty"` // cap on settle wait; <=0 uses the default
 
+	// Format "png" (with Render) asks for the screen as a base64 PNG in Data.
+	Format string `json:"format,omitempty"`
+
 	// rendered capture response (Render == true); Cols/Rows carry the grid size.
 	Lines     []string `json:"lines,omitempty"`
 	Cursor    *Cursor  `json:"cursor,omitempty"`

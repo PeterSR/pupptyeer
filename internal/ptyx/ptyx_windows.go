@@ -24,6 +24,7 @@ func (p *windowsPty) Write(b []byte) (int, error) { return p.cp.Write(b) }
 func (p *windowsPty) Resize(cols, rows uint16) error {
 	return p.cp.Resize(int(cols), int(rows))
 }
+func (p *windowsPty) ForegroundGroup() int { return 0 }
 func (p *windowsPty) Close() error {
 	p.closeOnce.Do(func() { p.closeErr = p.cp.Close() })
 	return p.closeErr

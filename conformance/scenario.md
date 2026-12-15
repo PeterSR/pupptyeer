@@ -35,9 +35,13 @@ Each runner uses a unique marker (`<LANG>-<nanotime>`) and `$PUPPTYEER_SOCK`.
        using the connection's default namespace (no per-call namespace) → assert it appears in the
        `default` list and **not** in the `nsB` list.
     6. Clean up: `kill` `dup` in `nsB` and the default session.
-17. print `OK <lang>` and exit 0. Any failed assertion → print `FAIL[<lang>] …` and exit non-zero.
+17. **exited vs lost**: `new_session` running `sh -c "exit 7"` with `requested_id = "exit-<marker>"`, wait (up to 2s) until `list_sessions` no longer includes it, then **attach** to it → the daemon answers `error` with `exit_code` `7`; assert the client's *exited* error with exit code `7`. Then **attach** to the session killed in step 10 → assert a plain error containing `not found`, **not** the exited error.
+18. **PNG capture**: `new_session` running `sh -c "printf '\033[41mX\033[0m'; sleep 2"` at 80×24, then the **PNG** capture (rendered capture with `format:"png"`) with a **settle** of 200ms (timeout 2000ms). Assert the returned bytes start with the 8-byte PNG signature and that the IHDR width and height (big-endian u32 at byte offsets 16 and 20) are both > 0 with width > height (80 columns by 24 rows). Then **kill** the session.
+19. **PNG capture against a daemon without it**: against a fake daemon of the runner's own on a temporary socket that answers every `capture_pane` with a plain rendered screen (`capture` with `cols`, `rows`, `lines`, and no `format`), the client's PNG capture must fail with an error containing `does not support PNG capture`, never return an empty image.
+20. print `OK <lang>` and exit 0. Any failed assertion → print `FAIL[<lang>] …` and exit non-zero.
 
 This exercises: server-assigned ids, attach/stream, write+echo, capture, list, detach,
-persistence, reattach replay, kill+reap, rendered capture + settle, gc-by-idle,
-caller-supplied ids with get-or-create continuation, and namespace isolation - i.e. the whole
+persistence, reattach replay, kill+reap, rendered capture + settle, PNG capture, gc-by-idle,
+caller-supplied ids with get-or-create continuation, namespace isolation, exited vs lost
+sessions, and the refusal of a PNG capture an older daemon cannot answer - i.e. the whole
 verb set and the load-bearing semantics from [PROTOCOL.md](../PROTOCOL.md).

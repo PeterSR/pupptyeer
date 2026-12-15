@@ -85,6 +85,13 @@ type Session struct {
 
 	alive  atomic.Bool
 	killed atomic.Bool
+	// fgpgrp is the terminal's foreground process group, read by Hangup or by
+	// ForceKill, in either case before the master is closed: after that it
+	// can no longer be read.
+	fgpgrp atomic.Int32
+	// cgroup is the cgroup the session's processes live in when it is not the
+	// daemon's own, set by SetCgroup (Linux).
+	cgroup atomic.Pointer[string]
 
 	// lastActivity is the UnixNano of the most recent PTY input or output.
 	lastActivity atomic.Int64
@@ -270,7 +277,7 @@ func (s *Session) finish() {
 		if err := s.cmd.Wait(); err != nil {
 			var ee *exec.ExitError
 			if errors.As(err, &ee) {
-				exitCode = ee.ExitCode()
+				exitCode = exitCodeOf(ee)
 			} else {
 				exitCode = 1
 			}
@@ -486,6 +493,105 @@ func (s *Session) Exited() (bool, int) {
 	}
 }
 
+// Pid is the child's process id, or 0 if it has none.
+func (s *Session) Pid() int {
+	if s.cmd.Process == nil {
+		return 0
+	}
+	return s.cmd.Process.Pid
+}
+
+// Done is closed once the child has been reaped.
+func (s *Session) Done() <-chan struct{} { return s.exited }
+
+// Hangup does what closing a terminal window does, and nothing more: SIGHUP
+// to the terminal's foreground process group and to the child's own group,
+// then the master closed. The program exits its own way and readLoop reaps
+// it. Marks the session killed, so its exit is not reported as the program's
+// own. Pair it with ForceKill for whatever ignores the hangup.
+func (s *Session) Hangup() {
+	if !s.alive.Load() {
+		return
+	}
+	s.killed.Store(true)
+	s.hangup()
+}
+
+// SetCgroup tells the session which cgroup its processes live in, when that
+// is not the daemon's own (a systemd scope), as the unified hierarchy names
+// it. ForceKill uses it once the child is reaped; Linux only, elsewhere a
+// no-op.
+func (s *Session) SetCgroup(path string) {
+	if path != "" {
+		s.cgroup.Store(&path)
+	}
+}
+
+// ForceKill SIGKILLs the terminal's foreground group and the child's group,
+// every process left in the child's session (Linux), and the child unless it
+// is already reaped. Also after the child is gone: the program may have
+// exited on the hangup and left a job that ignored it, a dev server or a
+// background job that would otherwise outlive the session holding its port
+// and the PTY. After the reap the child's pid and its group ids may belong to
+// someone else, so on Linux only processes in the session's own cgroup are
+// killed, one by one, and elsewhere nothing is. Does not wait; see Done.
+func (s *Session) ForceKill() { ForceKillAll(s) }
+
+// procScanner is scanProcs; a var so a test can switch the scan off and so
+// see what the process-group kills alone reach.
+var procScanner = scanProcs
+
+// ForceKillAll is ForceKill for several sessions with one scan of /proc.
+func ForceKillAll(sessions ...*Session) {
+	var sids, pgrps []int
+	for _, s := range sessions {
+		reaped := false
+		select {
+		case <-s.exited:
+			reaped = true
+		default:
+		}
+		if !reaped && s.fgpgrp.Load() == 0 && s.pty != nil {
+			// Only Hangup reads it otherwise, and kill and gc do not hang up.
+			s.fgpgrp.Store(int32(s.pty.ForegroundGroup()))
+		}
+		if pid := s.Pid(); pid > 0 {
+			sids = append(sids, pid)
+		}
+		if g := int(s.fgpgrp.Load()); g > 0 {
+			pgrps = append(pgrps, g)
+		}
+	}
+	scan := procScanner(sids, pgrps)
+	for _, s := range sessions {
+		reaped := false
+		select {
+		case <-s.exited:
+			reaped = true
+		default:
+			s.killed.Store(true)
+		}
+		s.forceKill(reaped, scan)
+	}
+}
+
+// procScan is what one pass over /proc found: process ids by the session id
+// and by the process group id they carry.
+type procScan struct {
+	bySid  map[int][]int
+	byPgrp map[int][]int
+}
+
+// Release closes the master and the emulator's reply pipe without waiting for
+// the read loop, which a stray process can keep blocked on the slave. Pair it
+// with ForceKill; Kill is the waiting form.
+func (s *Session) Release() {
+	if s.pty != nil {
+		_ = s.pty.Close()
+	}
+	s.closeTerm()
+}
+
 // Killed reports whether Kill was called on this session.
 func (s *Session) Killed() bool { return s.killed.Load() }
 
@@ -496,7 +602,7 @@ func (s *Session) Kill() {
 	}
 	s.killed.Store(true)
 	if s.pty != nil {
-		_ = s.pty.Close() // SIGHUP to the child via the controlling tty
+		_ = s.pty.Close() // hangs the terminal up once readLoop lets go of the master; the Kill below is what ends the child
 	}
 	if s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()

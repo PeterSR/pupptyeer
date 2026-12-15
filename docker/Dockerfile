@@ -53,7 +53,8 @@ COPY --chown=0:0 --chmod=0755 docker/pupptyeer-entrypoint.sh /opt/pupptyeer/bin/
 
 ENV HOME=/home/pupptyeer \
     PATH=/opt/pupptyeer/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    PUPPTYEER_SOCK=/tmp/pupptyeer/daemon.sock
+    PUPPTYEER_SOCK=/tmp/pupptyeer/daemon.sock \
+    PUPPTYEER_SYSTEMD_SCOPES=0
 
 USER pupptyeer
 WORKDIR /home/pupptyeer

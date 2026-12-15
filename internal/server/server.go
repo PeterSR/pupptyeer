@@ -11,9 +11,11 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/PeterSR/pupptyeer/internal/protocol"
+	"github.com/PeterSR/pupptyeer/pkg/ptysession"
 )
 
 // outboundQueue bounds a connection's pending-write buffer. If a client
@@ -51,6 +53,51 @@ type Server struct {
 	mu       sync.Mutex
 	conns    map[*conn]struct{}
 	sessions map[sessKey]*session
+	exited   map[sessKey]exitRecord
+
+	// placer files sessions under systemd scopes; nil until EnableScopes.
+	placer  *scopePlacer
+	closing atomic.Bool
+	// creating counts the new_session handlers past their closing check, so
+	// Close can wait for the sessions they are about to register.
+	creating sync.WaitGroup
+	// snapshotted is set once Close has taken its list of sessions.
+	snapshotted atomic.Bool
+	// createHook, if set, runs in a create between spawning and registering.
+	createHook func(*session)
+}
+
+const errShuttingDown = "daemon shutting down"
+
+// ShutdownGrace is how long Close waits, after hanging every session up, for
+// the programs to exit on their own before it SIGKILLs what is left. Well
+// inside systemd's default stop timeout (90s). A var so tests can shorten it.
+var ShutdownGrace = 5 * time.Second
+
+// createWait bounds how long Close waits for a create already underway, which
+// is the longest a create can take: its scope placement. A var so tests can
+// shorten it.
+var createWait = placeBudget
+
+// ShutdownKillWait bounds how long Close waits on sessions after SIGKILL. A
+// process outside the signalled groups that still holds the PTY slave keeps a
+// session's read loop from ever ending, and the daemon exits regardless.
+var ShutdownKillWait = 2 * time.Second
+
+// MaxReplyLine is protocol.MaxLine as a var a test can lower.
+var MaxReplyLine = protocol.MaxLine
+
+// ExitedKeep is how long the exit code of a session whose program exited is
+// kept for a later attach. Past it, or after a daemon restart, an attach
+// finds the session not found: lost, not exited.
+var ExitedKeep = time.Hour
+
+// maxExited caps the kept exit codes; the oldest go first past it.
+const maxExited = 1024
+
+type exitRecord struct {
+	code int
+	at   time.Time
 }
 
 // New starts a Server listening on socketPath. The caller owns the
@@ -64,7 +111,28 @@ func New(socketPath string) (*Server, error) {
 		ln:       ln,
 		conns:    make(map[*conn]struct{}),
 		sessions: make(map[sessKey]*session),
+		exited:   make(map[sessKey]exitRecord),
 	}, nil
+}
+
+// EnableScopes files every session created from now on under its own
+// transient systemd scope (Linux with a systemd user manager; a no-op
+// elsewhere). See scope_name.go for the unit hierarchy.
+func (s *Server) EnableScopes() {
+	s.placer = newScopePlacer()
+}
+
+// pendingCreate registers a new_session handler with Close, or reports that
+// the daemon is shutting down. The closing check and the registration are one
+// step under mu, so Close cannot miss a create it did not refuse.
+func (s *Server) pendingCreate() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closing.Load() {
+		return false
+	}
+	s.creating.Add(1)
+	return true
 }
 
 // Serve runs the accept loop until Close.
@@ -79,6 +147,13 @@ func (s *Server) Serve() error {
 		}
 		c := newConn(s, nc)
 		s.mu.Lock()
+		if s.closing.Load() {
+			// Close has taken, or is about to take, its snapshot of the
+			// connections; one registered now would escape it.
+			s.mu.Unlock()
+			_ = nc.Close()
+			continue
+		}
 		s.conns[c] = struct{}{}
 		s.mu.Unlock()
 		go func() {
@@ -90,11 +165,33 @@ func (s *Server) Serve() error {
 	}
 }
 
-// Close stops accepting, drops all connections, and kills every session.
+// Close stops accepting, drops all connections, and ends every session the
+// way closing its terminal window would: SIGHUP, then ShutdownGrace for the
+// programs to exit their own way (an agent finishing its transcript, a shell
+// writing its history), then SIGKILL for what is left.
+//
+// Connections go first, so no client hears an exit for a session the
+// shutdown ended: to a client, a session the daemon no longer has is lost,
+// which it can tell apart from one whose program exited.
+//
+// Worst case, in sequence: createWait for a create underway, ShutdownGrace,
+// scopeEndTimeout for the scopes, ShutdownKillWait, then for a scope that is
+// still coming up (scopeCallTimeout plus scopeEndTimeout).
 func (s *Server) Close() error {
+	s.mu.Lock()
+	s.closing.Store(true)
+	s.mu.Unlock()
 	err := s.ln.Close()
 	if s.rawLn != nil {
 		_ = s.rawLn.Close() // stops serveRaw's accept loop
+	}
+	// A create underway registers its session before it is done, so the
+	// snapshot below holds it.
+	created := make(chan struct{})
+	go func() { s.creating.Wait(); close(created) }()
+	select {
+	case <-created:
+	case <-time.After(createWait):
 	}
 	s.mu.Lock()
 	conns := make([]*conn, 0, len(s.conns))
@@ -105,14 +202,103 @@ func (s *Server) Close() error {
 	for _, sess := range s.sessions {
 		sessions = append(sessions, sess)
 	}
+	s.snapshotted.Store(true)
 	s.mu.Unlock()
 	for _, c := range conns {
 		c.shutdown()
 	}
 	for _, sess := range sessions {
-		sess.kill()
+		sess.core.Hangup()
+	}
+	waitAll(sessions, ShutdownGrace)
+	cores := make([]*ptysession.Session, len(sessions))
+	for i, sess := range sessions {
+		cores[i] = sess.core
+	}
+	ptysession.ForceKillAll(cores...)
+	if s.placer != nil {
+		// What escaped the process groups and the session sweep, in cgroup
+		// terms: systemd knows every process of the scope.
+		s.placer.end(scopeRefs(sessions)...)
+	}
+	waitAll(sessions, ShutdownKillWait)
+	for _, sess := range sessions {
+		sess.core.Release()
+	}
+	if s.placer != nil {
+		// A scope that comes up late is ended by its session's adopt path, which
+		// needs the placer still open.
+		s.placer.waitLate()
+		s.placer.close()
 	}
 	return err
+}
+
+func scopeRefs(sessions []*session) []scopeRef {
+	refs := make([]scopeRef, 0, len(sessions))
+	for _, sess := range sessions {
+		if ref := sess.endScope(); ref.unit != "" {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+// waitAll waits until every session's child has been reaped, or d has passed.
+func waitAll(sessions []*session, d time.Duration) {
+	deadline := time.After(d)
+	for _, sess := range sessions {
+		select {
+		case <-sess.core.Done():
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// finishSession removes sess from the registry and, when keep is set, keeps
+// its exit code for a later attach, in one step so that a new session
+// reusing the id cannot slip between the two and have its fresh start undone.
+// Does nothing if the registry no longer maps the id to sess.
+func (s *Server) finishSession(sess *session, code int, keep bool) {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := sessKey{sess.namespace, sess.id}
+	if s.sessions[key] != sess {
+		return
+	}
+	delete(s.sessions, key)
+	if !keep {
+		return
+	}
+	var oldest sessKey
+	var oldestAt time.Time
+	for k, rec := range s.exited {
+		if now.Sub(rec.at) > ExitedKeep {
+			delete(s.exited, k)
+			continue
+		}
+		if oldestAt.IsZero() || rec.at.Before(oldestAt) {
+			oldest, oldestAt = k, rec.at
+		}
+	}
+	if len(s.exited) >= maxExited {
+		delete(s.exited, oldest)
+	}
+	s.exited[key] = exitRecord{code: code, at: now}
+}
+
+// keptExit returns the kept exit code of a session. It is not consumed: every
+// client that attaches within ExitedKeep hears it.
+func (s *Server) keptExit(ns, id string) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.exited[sessKey{nsOf(ns), id}]
+	if !ok || time.Since(rec.at) > ExitedKeep {
+		return 0, false
+	}
+	return rec.code, true
 }
 
 // addSession registers sess and returns the session now mapped to its id. If a
@@ -128,21 +314,8 @@ func (s *Server) addSession(sess *session) *session {
 		return cur
 	}
 	s.sessions[key] = sess
+	delete(s.exited, key) // a reused id starts afresh
 	return sess
-}
-
-// removeSession deregisters sess, but only if the registry still maps its id to
-// THIS session. Caller-supplied ids are reusable, so a session can die while a
-// newer session already holds the same id; a blind delete-by-id would evict the
-// live newcomer and orphan its PTY. The identity check makes the dying session's
-// onExit a no-op in that case.
-func (s *Server) removeSession(sess *session) {
-	s.mu.Lock()
-	key := sessKey{sess.namespace, sess.id}
-	if s.sessions[key] == sess {
-		delete(s.sessions, key)
-	}
-	s.mu.Unlock()
 }
 
 func (s *Server) getSession(ns, id string) *session {
@@ -196,11 +369,16 @@ func (s *Server) gc(maxIdleSeconds int, ns string, all bool) []protocol.SessionI
 	s.mu.Unlock()
 
 	out := make([]protocol.SessionInfo, 0, len(victims))
+	var wg sync.WaitGroup
 	for _, sess := range victims {
-		info := sess.info() // snapshot before kill removes it from the registry
-		sess.kill()
-		out = append(out, info)
+		out = append(out, sess.info()) // snapshot before kill removes it from the registry
+		wg.Add(1)
+		go func(sess *session) {
+			defer wg.Done()
+			sess.kill()
+		}(sess)
 	}
+	wg.Wait()
 	return out
 }
 
@@ -215,8 +393,11 @@ type conn struct {
 	done chan struct{}
 	once sync.Once
 
-	mu       sync.Mutex
-	attached map[sessKey]bool
+	mu sync.Mutex
+	// attached holds the session object each (namespace, id) is attached to,
+	// not just the key: a late notice for an ended session must not touch the
+	// attachment to a newer one that reused its id.
+	attached map[sessKey]*session
 }
 
 func newConn(srv *Server, nc net.Conn) *conn {
@@ -225,20 +406,31 @@ func newConn(srv *Server, nc net.Conn) *conn {
 		nc:       nc,
 		out:      make(chan []byte, outboundQueue),
 		done:     make(chan struct{}),
-		attached: make(map[sessKey]bool),
+		attached: make(map[sessKey]*session),
 	}
 }
 
-func (c *conn) addSession(ns, id string) {
+func (c *conn) addSession(s *session) {
 	c.mu.Lock()
-	c.attached[sessKey{ns, id}] = true
+	c.attached[sessKey{s.namespace, s.id}] = s
 	c.mu.Unlock()
 }
 
-func (c *conn) dropSession(ns, id string) {
+// dropSession forgets the attachment to s, unless the id has since been
+// attached to a newer session.
+func (c *conn) dropSession(s *session) {
 	c.mu.Lock()
-	delete(c.attached, sessKey{ns, id})
+	key := sessKey{s.namespace, s.id}
+	if c.attached[key] == s {
+		delete(c.attached, key)
+	}
 	c.mu.Unlock()
+}
+
+func (c *conn) attachedTo(s *session) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.attached[sessKey{s.namespace, s.id}] == s
 }
 
 // send enqueues a message for the writer. Non-blocking: if the queue is
@@ -330,6 +522,11 @@ func (c *conn) dispatch(m protocol.Message) {
 
 func (c *conn) handleNewSession(m protocol.Message) {
 	ns := nsOf(m.Namespace)
+	if !c.srv.pendingCreate() {
+		c.sendError(m.ID, ns, "", errShuttingDown)
+		return
+	}
+	defer c.srv.creating.Done()
 	// Caller-supplied id: with GetOrCreate, an alive session already holding
 	// the id is returned as-is (continuation); without it, a live clash errors.
 	// The clash check is per-namespace: the same id may live in two namespaces.
@@ -348,7 +545,22 @@ func (c *conn) handleNewSession(m protocol.Message) {
 		c.sendError(m.ID, ns, "", err.Error())
 		return
 	}
-	if winner := c.srv.addSession(s); winner != s {
+	if c.srv.createHook != nil {
+		c.srv.createHook(s)
+	}
+	winner := c.srv.addSession(s)
+	s.markReady()
+	if c.srv.closing.Load() {
+		// Close hangs the session up with the rest if it registered before
+		// Close took its list; otherwise (Close gave up waiting, or the
+		// session lost the id race and was never registered) it is ours to end.
+		if c.srv.snapshotted.Load() || winner != s {
+			s.kill()
+		}
+		c.sendError(m.ID, ns, "", errShuttingDown)
+		return
+	}
+	if winner != s {
 		// A concurrent create with the same requested_id beat us to the
 		// registry. Discard our just-spawned duplicate so we don't orphan a
 		// live PTY, then honour the same get_or_create semantics as the top.
@@ -363,13 +575,20 @@ func (c *conn) handleNewSession(m protocol.Message) {
 }
 
 func (c *conn) handleAttach(m protocol.Message) {
-	s := c.srv.getSession(m.Namespace, m.Session)
-	if s == nil {
-		c.sendError(m.ID, m.Namespace, m.Session, "session not found")
+	if s := c.srv.getSession(m.Namespace, m.Session); s != nil && s.attach(c, m.ID, m.Cols, m.Rows) {
 		return
 	}
-	c.send(protocol.Message{Type: protocol.TypeAttached, ID: m.ID, Namespace: s.namespace, Session: s.id})
-	s.attach(c, m.Cols, m.Rows)
+	// Not registered, or exited between the lookup and the attach.
+	if code, ok := c.srv.keptExit(m.Namespace, m.Session); ok {
+		// An error carrying the code, so a client that predates it fails
+		// instead of waiting for an attached that never comes.
+		c.send(protocol.Message{
+			Type: protocol.TypeError, ID: m.ID, Namespace: nsOf(m.Namespace), Session: m.Session,
+			Message: fmt.Sprintf("session exited with code %d", code), ExitCode: &code,
+		})
+		return
+	}
+	c.sendError(m.ID, m.Namespace, m.Session, "session not found")
 }
 
 func (c *conn) handleWrite(m protocol.Message) {
@@ -405,9 +624,40 @@ func (c *conn) handleCapture(m protocol.Message) {
 	// forever (with the emulator drained this always completes immediately).
 	settle := time.Duration(m.SettleMs) * time.Millisecond
 	timeout := time.Duration(m.TimeoutMs) * time.Millisecond
+	if m.Format != "" && m.Format != "png" {
+		c.sendError(m.ID, s.namespace, m.Session, "unknown capture format: "+m.Format)
+		return
+	}
+	if m.Format == "png" && !m.Render {
+		c.sendError(m.ID, s.namespace, m.Session, `capture format "png" requires render:true`)
+		return
+	}
 	if m.Render {
 		if s.core.Raw() {
 			c.sendError(m.ID, s.namespace, m.Session, "rendered capture is unavailable on a raw session (created with raw:true); use capture without render for raw scrollback")
+			return
+		}
+		if m.Format == "png" {
+			img, err := s.core.CapturePNG(settle, timeout)
+			if err != nil {
+				c.sendError(m.ID, s.namespace, m.Session, err.Error())
+				return
+			}
+			reply := protocol.Message{
+				Type: protocol.TypeCapture, ID: m.ID, Namespace: s.namespace, Session: s.id,
+				Format: "png", Data: protocol.EncodeData(img.Data), Cols: img.Cols, Rows: img.Rows,
+			}
+			// A longer line would make the client drop the whole connection.
+			line, err := protocol.Marshal(reply)
+			if err != nil {
+				c.sendError(m.ID, s.namespace, s.id, err.Error())
+				return
+			}
+			if len(line) > MaxReplyLine {
+				c.sendError(m.ID, s.namespace, s.id, fmt.Sprintf("PNG capture too large for the wire (%d KiB encoded, at most %d KiB): the %dx%d screen has too many colours to compress; capture without format, or use a smaller terminal", (len(line)+1023)/1024, MaxReplyLine/1024, img.Cols, img.Rows))
+				return
+			}
+			c.send(reply)
 			return
 		}
 		scr, err := s.core.CaptureScreen(settle, timeout)
@@ -451,15 +701,13 @@ func (c *conn) shutdown() {
 		close(c.done)
 		_ = c.nc.Close()
 		c.mu.Lock()
-		keys := make([]sessKey, 0, len(c.attached))
-		for key := range c.attached {
-			keys = append(keys, key)
+		attached := make([]*session, 0, len(c.attached))
+		for _, s := range c.attached {
+			attached = append(attached, s)
 		}
 		c.mu.Unlock()
-		for _, key := range keys {
-			if s := c.srv.getSession(key.ns, key.id); s != nil {
-				s.detach(c)
-			}
+		for _, s := range attached {
+			s.detach(c)
 		}
 		// NB: we deliberately do NOT close(c.out). send() may race with
 		// shutdown from a session's read loop; closing would risk a

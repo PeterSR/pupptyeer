@@ -29,6 +29,18 @@ export function defaultSocketPath() {
   return path.join(os.tmpdir(), "pupptyeer-" + uid, "daemon.sock");
 }
 
+// SessionExitedError is what attach rejects with for a session whose program
+// has exited (within the daemon's exit retention window). A plain "session not
+// found" error instead means the session is lost.
+export class SessionExitedError extends Error {
+  constructor(session, exitCode) {
+    super(`session ${session} exited with code ${exitCode}`);
+    this.name = "SessionExitedError";
+    this.session = session;
+    this.exitCode = exitCode;
+  }
+}
+
 export class PupptyeerClient {
   constructor(socket, namespace = DEFAULT_NAMESPACE) {
     this.sock = socket;
@@ -88,7 +100,7 @@ export class PupptyeerClient {
     if (msg.id && this.pending.has(msg.id)) {
       const { resolve, reject } = this.pending.get(msg.id);
       this.pending.delete(msg.id);
-      if (msg.type === "error") reject(new Error(msg.message));
+      if (msg.type === "error") reject(Object.assign(new Error(msg.message), { reply: msg }));
       else resolve(msg);
       return;
     }
@@ -165,7 +177,16 @@ export class PupptyeerClient {
     const msg = all ? { type: "list_sessions", all: true } : { type: "list_sessions", namespace: this._ns(namespace) };
     return (await this._call(msg)).sessions || [];
   }
-  async attach(session, { cols = 0, rows = 0, namespace } = {}) { await this._call({ type: "attach", namespace: this._ns(namespace), session, cols, rows }); }
+  async attach(session, { cols = 0, rows = 0, namespace } = {}) {
+    try {
+      await this._call({ type: "attach", namespace: this._ns(namespace), session, cols, rows });
+    } catch (e) {
+      if (e.reply?.exit_code != null) {
+        throw new SessionExitedError(session, e.reply.exit_code);
+      }
+      throw e;
+    }
+  }
   detach(session, { namespace } = {}) { this._send({ type: "detach", namespace: this._ns(namespace), session }); }
   writePane(session, text, { namespace } = {}) { this._send({ type: "write_pane", namespace: this._ns(namespace), session, data: Buffer.from(text).toString("base64") }); }
   writeBytes(session, buf, { namespace } = {}) { this._send({ type: "write_pane", namespace: this._ns(namespace), session, data: Buffer.from(buf).toString("base64") }); }
@@ -174,6 +195,17 @@ export class PupptyeerClient {
   async capturePane(session, { settleMs = 0, timeoutMs = 0, namespace } = {}) {
     const r = await this._call({ type: "capture_pane", namespace: this._ns(namespace), session, settle_ms: settleMs, timeout_ms: timeoutMs });
     return Buffer.from(r.data || "", "base64");
+  }
+  // captureScreenPng returns the rendered screen drawn as PNG bytes (a fixed
+  // cell size, so the image is cols*cellW by rows*cellH). Errors on a raw
+  // session, like captureScreen.
+  async captureScreenPng(session, { settleMs = 0, timeoutMs = 0, namespace } = {}) {
+    const r = await this._call({ type: "capture_pane", namespace: this._ns(namespace), session, render: true, format: "png", settle_ms: settleMs, timeout_ms: timeoutMs });
+    // An older daemon ignores format and answers a rendered screen.
+    if (r.format !== "png" || !r.data) {
+      throw new Error("daemon does not support PNG capture");
+    }
+    return Buffer.from(r.data, "base64");
   }
   // captureScreen returns the daemon's authoritative rendered screen (the
   // visible grid, not scrollback): { cols, rows, lines, cursor, altScreen }.

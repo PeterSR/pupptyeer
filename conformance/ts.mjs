@@ -1,5 +1,9 @@
 // Conformance runner (TypeScript/Node) - implements conformance/scenario.md.
-import { PupptyeerClient } from "../clients/typescript/index.mjs";
+import { PupptyeerClient, SessionExitedError } from "../clients/typescript/index.mjs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs";
 
 const sock = process.env.PUPPTYEER_SOCK;
 function fail(msg) { console.error("FAIL[ts] " + msg); process.exit(1); }
@@ -123,6 +127,56 @@ if ((await c.listSessions({ namespace: nsB })).find((s) => s.id === defId))
   fail("default session leaked into nsB list");
 await c.kill(dup, { namespace: nsB });
 await c.kill(defId);
+
+// exited vs lost: an exited program's code is kept for a later attach; a
+// killed session is simply not found.
+const exId = "exit-" + marker;
+await c.newSession({ command: "sh", args: ["-c", "exit 7"], cols: 80, rows: 24, requestedId: exId });
+deadline = Date.now() + 2000;
+while (Date.now() < deadline && (await c.listSessions()).find((s) => s.id === exId)) await sleep(40);
+let exErr = null;
+try { await c.attach(exId); } catch (e) { exErr = e; }
+if (!(exErr instanceof SessionExitedError)) fail(`attach to an exited session: ${exErr}`);
+if (exErr.exitCode !== 7) fail(`exited session code ${exErr.exitCode}, want 7`);
+let lostErr = null;
+try { await c.attach(id); } catch (e) { lostErr = e; }
+if (!lostErr || lostErr instanceof SessionExitedError || !String(lostErr.message).includes("not found"))
+  fail(`attach to a killed session: ${lostErr}`);
+
+// PNG capture: a red-background cell renders to a real image, wider than tall at 80x24.
+const idPng = await c.newSession({ command: "sh", args: ["-c", "printf '\\033[41mX\\033[0m'; sleep 2"], cols: 80, rows: 24 });
+const png = await c.captureScreenPng(idPng, { settleMs: 200, timeoutMs: 2000 });
+if (png.length < 24 || !png.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])))
+  fail("PNG capture does not start with the PNG signature");
+const pngW = png.readUInt32BE(16), pngH = png.readUInt32BE(20);
+if (pngW === 0 || pngH === 0 || pngW <= pngH) fail(`PNG size ${pngW}x${pngH}, want width > height > 0`);
+await c.kill(idPng);
+
+// A daemon that predates PNG capture ignores `format` and answers a plain rendered screen:
+// the client must refuse it, not return an empty image.
+const oldDir = fs.mkdtempSync(path.join(os.tmpdir(), "pupptyeer-old-"));
+const oldPath = path.join(oldDir, "old.sock");
+const oldSrv = net.createServer((conn) => {
+  let buf = "";
+  conn.on("data", (d) => {
+    buf += d.toString();
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const req = JSON.parse(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+      conn.write(JSON.stringify({ type: "capture", id: req.id, session: req.session || "", cols: 2, rows: 1, lines: ["hi"] }) + "\n");
+    }
+  });
+});
+await new Promise((r) => oldSrv.listen(oldPath, r));
+const old = await PupptyeerClient.connect(oldPath);
+let oldErr = null;
+try { await old.captureScreenPng("s"); } catch (e) { oldErr = e; }
+if (!oldErr || !String(oldErr.message).includes("does not support PNG capture"))
+  fail(`PNG capture from a daemon without PNG support: ${oldErr}`);
+old.close();
+oldSrv.close();
+fs.rmSync(oldDir, { recursive: true, force: true });
 
 c.close();
 b.close();
