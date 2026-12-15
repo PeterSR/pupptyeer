@@ -532,19 +532,28 @@ func TestEndAndReleaseLeaveANewerScopeOfTheSameName(t *testing.T) {
 	}
 }
 
-// Scopes are bound to the daemon's service, and stopped only after it.
-func TestScopeIsBoundToTheDaemonsService(t *testing.T) {
-	requireUserManager(t)
+// startTestService runs a throwaway transient service for a scope to be bound
+// to, since the daemon's own unit does not exist on every machine. It skips
+// the test when no such service can be started.
+func startTestService(t *testing.T, name string) string {
+	t.Helper()
 	run, err := exec.LookPath("systemd-run")
 	if err != nil {
 		t.Skip("no systemd-run")
 	}
-	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
-	service := "ptytest-bind-" + suffix + ".service"
+	service := "ptytest-" + name + ".service"
 	if out, err := exec.Command(run, "--user", "--collect", "--unit="+service, "sleep", "60").CombinedOutput(); err != nil {
 		t.Skipf("cannot start a transient service: %v: %s", err, out)
 	}
 	t.Cleanup(func() { _ = exec.Command("systemctl", "--user", "stop", service).Run() })
+	return service
+}
+
+// Scopes are bound to the daemon's service, and stopped only after it.
+func TestScopeIsBoundToTheDaemonsService(t *testing.T) {
+	requireUserManager(t)
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	service := startTestService(t, "bind-"+suffix)
 
 	ns := "bind-" + suffix
 	t.Cleanup(func() { stopSliceOf(t, ns) })
@@ -842,6 +851,7 @@ func TestLateScopeOfAnEndedSessionIsEnded(t *testing.T) {
 // wait for it, within their budget, and so are all bound to the service.
 func TestPlacementsWaitForARunningServiceLookup(t *testing.T) {
 	requireUserManager(t)
+	service := startTestService(t, "wait-"+strconv.FormatInt(time.Now().UnixNano(), 36))
 	p := newScopePlacer()
 	defer p.close()
 	// Connected first, so the look-up below runs on the cached connection.
@@ -855,7 +865,7 @@ func TestPlacementsWaitForARunningServiceLookup(t *testing.T) {
 	p.unitOfPID = func(context.Context, *sd.Conn, uint32) (string, error) {
 		close(started)
 		time.Sleep(600 * time.Millisecond)
-		return "pupptyeer.service", nil
+		return service, nil
 	}
 	ns := "wait-" + strconv.FormatInt(time.Now().UnixNano(), 36)
 	t.Cleanup(func() { stopSliceOf(t, ns) })
@@ -903,8 +913,8 @@ func TestPlacementsWaitForARunningServiceLookup(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Contains(binds, "pupptyeer.service") {
-			t.Errorf("placement %d BindsTo = %v, want pupptyeer.service", i, binds)
+		if !slices.Contains(binds, service) {
+			t.Errorf("placement %d BindsTo = %v, want %s", i, binds, service)
 		}
 	}
 }
