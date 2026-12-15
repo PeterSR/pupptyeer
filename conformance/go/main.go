@@ -311,7 +311,7 @@ func main() {
 	// exited vs lost: an exited program's code is kept for a later attach; a
 	// killed session is simply not found.
 	exID := "exit-" + marker
-	if _, err := c.NewSession("sh", []string{"-c", "exit 7"}, "", nil, 80, 24, client.WithSessionID(exID)); err != nil {
+	if _, err := c.NewSession("sh", []string{"-c", "echo exitout-" + marker + "; exit 7"}, "", nil, 80, 24, client.WithSessionID(exID)); err != nil {
 		fail("new_session(exit 7): %v", err)
 	}
 	exDeadline := time.Now().Add(2 * time.Second)
@@ -325,6 +325,9 @@ func main() {
 	var ex *client.ExitedError
 	if err := c.Attach(exID, 0, 0); !errors.As(err, &ex) || ex.ExitCode != 7 {
 		fail("attach to an exited session = %v, want ExitedError with code 7", err)
+	}
+	if want := "exitout-" + marker + "\r\n"; string(ex.Output) != want {
+		fail("exited session output %q, want %q", ex.Output, want)
 	}
 	if err := c.Attach(id, 0, 0); err == nil || errors.As(err, &ex) || !strings.Contains(err.Error(), "not found") {
 		fail("attach to a killed session = %v, want session not found", err)

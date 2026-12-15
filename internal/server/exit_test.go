@@ -100,7 +100,7 @@ func TestKeptExitsAreCapped(t *testing.T) {
 	for i := 0; i < n; i++ {
 		sess := &session{namespace: "default", id: strconv.Itoa(i)}
 		srv.sessions[sessKey{"default", sess.id}] = sess
-		srv.finishSession(sess, i, true)
+		srv.finishSession(sess, i, true, nil)
 		// The oldest is chosen by timestamp; keep each distinct.
 		time.Sleep(time.Microsecond)
 	}
@@ -111,8 +111,8 @@ func TestKeptExitsAreCapped(t *testing.T) {
 	if _, ok := srv.keptExit("default", "0"); ok {
 		t.Error("the oldest exit survived the cap")
 	}
-	if code, ok := srv.keptExit("default", strconv.Itoa(n-1)); !ok || code != n-1 {
-		t.Errorf("newest exit = %d, %v", code, ok)
+	if rec, ok := srv.keptExit("default", strconv.Itoa(n-1)); !ok || rec.code != n-1 {
+		t.Errorf("newest exit = %d, %v", rec.code, ok)
 	}
 }
 
@@ -125,7 +125,7 @@ func TestFinishSessionLeavesAReusedID(t *testing.T) {
 	old := &session{namespace: "default", id: "x"}
 	fresh := &session{namespace: "default", id: "x"}
 	srv.sessions[key] = fresh
-	srv.finishSession(old, 5, true)
+	srv.finishSession(old, 5, true, nil)
 	if srv.sessions[key] != fresh {
 		t.Error("the finished session evicted the one now holding its id")
 	}

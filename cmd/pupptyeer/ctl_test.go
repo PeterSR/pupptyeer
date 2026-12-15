@@ -1,10 +1,13 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
+
+	client "github.com/PeterSR/pupptyeer/clients/go"
 )
 
 // TestExtractNSFlags pins the namespace-flag parsing, especially that a
@@ -275,5 +278,26 @@ func TestParseNewArgsEnvFile(t *testing.T) {
 	}
 	if _, err := parseNewArgs([]string{"--clean-env", "--env-file", filepath.Join(dir, "missing"), "bash"}, os.Environ); err == nil {
 		t.Fatal("expected an error for a missing file")
+	}
+}
+
+// An attach to an exited session prints the output it left behind, then the
+// exit line.
+func TestReportExitedPrintsTail(t *testing.T) {
+	outR, outW, _ := os.Pipe()
+	errR, errW, _ := os.Pipe()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outW, errW
+	err := reportExited(&client.ExitedError{Session: "s", ExitCode: 3, Output: []byte("last words\r\n")})
+	os.Stdout, os.Stderr = oldOut, oldErr
+	outW.Close()
+	errW.Close()
+	gotOut, _ := io.ReadAll(outR)
+	gotErr, _ := io.ReadAll(errR)
+	if err != nil {
+		t.Fatalf("reportExited = %v", err)
+	}
+	if string(gotOut) != "last words\r\n" || string(gotErr) != "[session exited: code 3]\n" {
+		t.Fatalf("stdout %q, stderr %q", gotOut, gotErr)
 	}
 }

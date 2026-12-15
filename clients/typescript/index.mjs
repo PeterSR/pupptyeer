@@ -33,11 +33,14 @@ export function defaultSocketPath() {
 // has exited (within the daemon's exit retention window). A plain "session not
 // found" error instead means the session is lost.
 export class SessionExitedError extends Error {
-  constructor(session, exitCode) {
+  // output: the last bytes the program wrote (Buffer, up to 64 KiB, possibly
+  // starting mid UTF-8 or escape sequence); empty if none.
+  constructor(session, exitCode, output = Buffer.alloc(0)) {
     super(`session ${session} exited with code ${exitCode}`);
     this.name = "SessionExitedError";
     this.session = session;
     this.exitCode = exitCode;
+    this.output = output;
   }
 }
 
@@ -190,7 +193,7 @@ export class PupptyeerClient {
       await this._call({ type: "attach", namespace: this._ns(namespace), session, cols, rows, output });
     } catch (e) {
       if (e.reply?.exit_code != null) {
-        throw new SessionExitedError(session, e.reply.exit_code);
+        throw new SessionExitedError(session, e.reply.exit_code, Buffer.from(e.reply.data || "", "base64"));
       }
       throw e;
     }

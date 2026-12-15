@@ -1,0 +1,312 @@
+//go:build !windows
+
+package server
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	client "github.com/PeterSR/pupptyeer/clients/go"
+)
+
+// unixPair returns the two ends of a connected unix stream socket, as the
+// daemon's side and the client's.
+func unixPair(t *testing.T) (srvSide, cliSide net.Conn) {
+	t.Helper()
+	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "p.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	acc := make(chan net.Conn, 1)
+	go func() {
+		c, _ := ln.Accept()
+		acc <- c
+	}()
+	cc, err := net.Dial("unix", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc := <-acc
+	t.Cleanup(func() { sc.Close(); cc.Close() })
+	return sc, cc
+}
+
+func rawTestServer(t *testing.T) (*Server, string, *client.Client) {
+	t.Helper()
+	srv, sock := newTestServer(t)
+	if err := srv.ListenRaw(RawSocketPath(sock)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	c, err := client.Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return srv, sock, c
+}
+
+// rawHandshake connects to the raw socket for id and returns the connection
+// with the handshake reply line read.
+func rawHandshake(t *testing.T, sock, id string) (net.Conn, string) {
+	t.Helper()
+	nc, err := net.Dial("unix", RawSocketPath(sock))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { nc.Close() })
+	if _, err := nc.Write([]byte(id + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	var line []byte
+	b := make([]byte, 1)
+	for !bytes.HasSuffix(line, []byte("\n")) {
+		if _, err := nc.Read(b); err != nil {
+			t.Fatalf("handshake read: %v", err)
+		}
+		line = append(line, b...)
+	}
+	return nc, string(line)
+}
+
+func readAllWithin(t *testing.T, nc net.Conn, d time.Duration) ([]byte, error) {
+	t.Helper()
+	_ = nc.SetReadDeadline(time.Now().Add(d))
+	return io.ReadAll(nc)
+}
+
+func shortDrain(t *testing.T, d time.Duration) {
+	old := rawDrainTimeout
+	rawDrainTimeout = d
+	t.Cleanup(func() { rawDrainTimeout = old })
+}
+
+func numbered(n, size int) [][]byte {
+	out := make([][]byte, n)
+	for i := range out {
+		out[i] = []byte(fmt.Sprintf("%04d", i) + strings.Repeat("x", size-4))
+	}
+	return out
+}
+
+func TestRawFinishDrainsQueuedBurst(t *testing.T) {
+	sc, cc := unixPair(t)
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	var want []byte
+	for _, b := range numbered(rawQueue, 1024) {
+		rc.enqueue(b)
+		want = append(want, b...)
+	}
+	rc.finish() // everything is queued before the writer has run at all
+	go rc.writeLoop()
+	got, err := readAllWithin(t, cc, 5*time.Second)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("read %d bytes, err %v; want all %d then EOF", len(got), err, len(want))
+	}
+}
+
+func TestRawDrainBoundedForNonReadingClient(t *testing.T) {
+	shortDrain(t, 200*time.Millisecond)
+	sc, cc := unixPair(t)
+	_ = cc // never read
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	go rc.writeLoop()
+	// More than a socket buffer holds, so the writer blocks.
+	for _, b := range numbered(rawQueue, 32*1024) {
+		rc.enqueue(b)
+	}
+	start := time.Now()
+	rc.finish()
+	select {
+	case <-rc.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("a client that never reads held the connection open")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("closed after %v, want about the drain bound", d)
+	}
+}
+
+func TestRawSlowClientDropLeavesNoHole(t *testing.T) {
+	sc, cc := unixPair(t)
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	chunks := numbered(rawQueue+3, 512)
+	for _, b := range chunks {
+		rc.enqueue(b)
+	}
+	// The drop is synchronous: no chunk can follow the one that overflowed.
+	select {
+	case <-rc.done:
+	default:
+		t.Fatal("the slow client was not dropped by the time enqueue returned")
+	}
+	go rc.writeLoop()
+	got, _ := readAllWithin(t, cc, 5*time.Second)
+	var prefix []byte
+	for _, b := range chunks[:rawQueue] {
+		prefix = append(prefix, b...)
+	}
+	if !bytes.HasPrefix(prefix, got) {
+		t.Fatalf("stream has a hole: %d bytes read are not a prefix of what was queued", len(got))
+	}
+}
+
+func TestRawExitWindowGetsReplayThenEOF(t *testing.T) {
+	srv, _, c := rawTestServer(t)
+	held := make(chan *session, 1)
+	srv.createHook = func(s *session) { held <- s }
+	if _, err := c.NewSession("sh", []string{"-c", "printf windowmark"}, "", nil, 80, 24); err != nil {
+		t.Fatal(err)
+	}
+	sess := <-held
+	<-sess.gone // exited and notified, as a raw attach that lost the race finds it
+	sc, cc := unixPair(t)
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	go rc.writeLoop()
+	sess.attachRaw(rc)
+	got, err := readAllWithin(t, cc, 5*time.Second)
+	if err != nil || string(got) != "windowmark" {
+		t.Fatalf("got %q, %v; want the replay then EOF", got, err)
+	}
+}
+
+func TestExitedSessionTailOverRawAndAttach(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	id, err := c.NewSession("sh", []string{"-c", "printf 'tailmark\\n'; exit 3"}, "", nil, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+
+	nc, line := rawHandshake(t, sock, id)
+	if line != "OK\n" {
+		t.Fatalf("handshake = %q", line)
+	}
+	got, err := readAllWithin(t, nc, 5*time.Second)
+	if err != nil || string(got) != "tailmark\r\n" {
+		t.Fatalf("raw tail = %q, %v", got, err)
+	}
+
+	err = c.Attach(id, 0, 0)
+	var ex *client.ExitedError
+	if !errors.As(err, &ex) || ex.ExitCode != 3 || string(ex.Output) != "tailmark\r\n" {
+		t.Fatalf("attach = %v, %+v", err, ex)
+	}
+}
+
+func TestExitedSessionWithoutOutputHasEmptyTail(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	id, _ := c.NewSession("sh", []string{"-c", "exit 0"}, "", nil, 80, 24)
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	nc, line := rawHandshake(t, sock, id)
+	got, err := readAllWithin(t, nc, 5*time.Second)
+	if line != "OK\n" || err != nil || len(got) != 0 {
+		t.Fatalf("handshake %q, tail %q, %v", line, got, err)
+	}
+}
+
+func TestExitTailClearedOnIDReuse(t *testing.T) {
+	srv, _, c := rawTestServer(t)
+	if _, err := c.NewSession("sh", []string{"-c", "echo old"}, "", nil, 80, 24, client.WithSessionID("reuse")); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	if _, err := c.NewSession("cat", nil, "", nil, 80, 24, client.WithSessionID("reuse")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := srv.keptExit("default", "reuse"); ok {
+		t.Fatal("a new session inherited the old exit and tail")
+	}
+	if err := c.Attach("reuse", 0, 0); err != nil {
+		t.Fatalf("attach to the new session: %v", err)
+	}
+}
+
+func TestExitTailCappedAndCopied(t *testing.T) {
+	srv, _, c := rawTestServer(t)
+	id, err := c.NewSession("sh", []string{"-c", "seq 1 40000"}, "", nil, 80, 24, client.WithRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	rec, ok := srv.keptExit("default", id)
+	if !ok {
+		t.Fatal("no kept exit")
+	}
+	if len(rec.tail) != exitTailBytes {
+		t.Fatalf("tail is %d bytes, want the cap %d", len(rec.tail), exitTailBytes)
+	}
+	if cap(rec.tail) >= ringSize {
+		t.Fatalf("tail has capacity %d: it pins the scrollback ring (%d)", cap(rec.tail), ringSize)
+	}
+	if !bytes.HasSuffix(rec.tail, []byte("40000\r\n")) {
+		t.Fatalf("tail does not end with the last line: %q", rec.tail[len(rec.tail)-20:])
+	}
+}
+
+func TestKilledSessionKeepsNoTail(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	id, _ := c.NewSession("sh", []string{"-c", "echo before; sleep 30"}, "", nil, 80, 24)
+	time.Sleep(200 * time.Millisecond)
+	if err := c.Kill(id); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, "the session gone", func() bool { return srv.getSession("default", id) == nil })
+	if n := keptCount(srv); n != 0 {
+		t.Fatalf("a kill kept %d exits", n)
+	}
+	_, line := rawHandshake(t, sock, id)
+	if !strings.HasPrefix(line, "ERR") {
+		t.Fatalf("raw handshake after a kill = %q", line)
+	}
+}
+
+// A live raw client whose program exits: the whole burst, then EOF.
+func TestRawClientGetsBurstAndEOFAtExit(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	id, err := c.NewSession("sh", []string{"-c", "sleep 0.4; seq 1 3000"}, "", nil, 80, 24, client.WithRaw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	nc, line := rawHandshake(t, sock, id)
+	if line != "OK\n" {
+		t.Fatalf("handshake %q", line)
+	}
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	got, err := readAllWithin(t, nc, 5*time.Second)
+	if err != nil || !bytes.HasSuffix(got, []byte("3000\r\n")) {
+		t.Fatalf("got %d bytes, err %v", len(got), err)
+	}
+}
+
+// A client that pipelined input after the daemon stopped listening to the
+// program still reads the output and a clean EOF, not a reset.
+func TestRawCleanEOFWithPipelinedInput(t *testing.T) {
+	srv, sock, c := rawTestServer(t)
+	id, _ := c.NewSession("sh", []string{"-c", "sleep 0.3; echo byebye"}, "", nil, 80, 24)
+	nc, _ := rawHandshake(t, sock, id)
+	waitUntil(t, "the exit kept", func() bool { return keptCount(srv) == 1 })
+	if _, err := nc.Write([]byte("late input\n")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readAllWithin(t, nc, 5*time.Second)
+	if errors.Is(err, syscall.ECONNRESET) {
+		t.Fatal("connection reset")
+	}
+	if err != nil || !bytes.Contains(got, []byte("byebye")) {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}

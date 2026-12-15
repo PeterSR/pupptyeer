@@ -12,7 +12,7 @@ from __future__ import annotations
 
 # Released version of this client, kept in step with the pupptyeer project
 # release (see PROTOCOL.md / git tags).
-__version__ = "0.11.0"
+__version__ = "0.12.0"
 
 import base64
 import json
@@ -76,10 +76,13 @@ class SessionExited(RuntimeError):
     daemon's exit retention window). A plain "session not found" error
     instead means the session is lost."""
 
-    def __init__(self, session: str, exit_code: int):
+    def __init__(self, session: str, exit_code: int, output: bytes = b""):
         super().__init__("session %s exited with code %d" % (session, exit_code))
         self.session = session
         self.exit_code = exit_code
+        # The last bytes the program wrote (up to 64 KiB, possibly starting
+        # mid UTF-8 or escape sequence); empty if none.
+        self.output = output
 
 
 class _ReplyError(RuntimeError):
@@ -292,7 +295,9 @@ class PupptyeerClient:
                         "output": output})
         except _ReplyError as e:
             if e.reply.get("exit_code") is not None:
-                raise SessionExited(session, e.reply["exit_code"]) from None
+                raise SessionExited(
+                    session, e.reply["exit_code"],
+                    base64.b64decode(e.reply.get("data", ""))) from None
             raise
 
     def detach(self, session: str, namespace: Optional[str] = None) -> None:

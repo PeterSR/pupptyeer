@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -19,6 +20,24 @@ func cursorVis(visible bool) string {
 		return ""
 	}
 	return " (hidden)"
+}
+
+// screenError turns a failed capture into the tool result. A session that is
+// not found may be one whose program exited a moment ago and is still kept, so
+// ask the daemon: an exit is reported with the code and what the program last
+// wrote, which is the screen a short program leaves behind.
+func screenError(c *client.Client, session, ns string, capErr error) *mcp.CallToolResult {
+	if strings.Contains(capErr.Error(), "session not found") {
+		err := c.AttachWith(session, 0, 0, client.WithoutOutput(), client.WithAttachNamespace(ns))
+		var ex *client.ExitedError
+		if errors.As(err, &ex) {
+			return mcp.NewToolResultText(fmt.Sprintf("program exited with code %d\n--\n%s", ex.ExitCode, ex.Output))
+		}
+		if err == nil {
+			_ = c.Detach(session, ns)
+		}
+	}
+	return mcp.NewToolResultErrorf("%v", capErr)
 }
 
 // buildServer wires the daemon's verbs as MCP tools. Each tool dials the
@@ -176,20 +195,20 @@ func buildServer(version string, d *daemonDialer) *server.MCPServer {
 			if format == "png" {
 				data, err := c.CaptureScreenPNG(session, opts...)
 				if err != nil {
-					return mcp.NewToolResultErrorf("%v", err), nil
+					return screenError(c, session, r.GetString("namespace", ""), err), nil
 				}
 				return mcp.NewToolResultImage("rendered screen", base64.StdEncoding.EncodeToString(data), "image/png"), nil
 			}
 			if !r.GetBool("render", true) {
 				data, err := c.CapturePane(session, opts...)
 				if err != nil {
-					return mcp.NewToolResultErrorf("%v", err), nil
+					return screenError(c, session, r.GetString("namespace", ""), err), nil
 				}
 				return mcp.NewToolResultText(string(data)), nil
 			}
 			scr, err := c.CaptureScreen(session, opts...)
 			if err != nil {
-				return mcp.NewToolResultErrorf("%v", err), nil
+				return screenError(c, session, r.GetString("namespace", ""), err), nil
 			}
 			out := strings.Join(scr.Lines, "\n")
 			alt := ""

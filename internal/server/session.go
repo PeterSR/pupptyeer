@@ -157,7 +157,20 @@ func (s *session) onOutput(chunk []byte) {
 func (s *session) onExit(exitCode int) {
 	<-s.ready
 	// A kill or a daemon shutdown ended it, not the program: no exit to keep.
-	s.srv.finishSession(s, exitCode, !s.core.Killed() && !s.srv.closing.Load())
+	keep := !s.core.Killed() && !s.srv.closing.Load()
+	var tail []byte
+	if keep {
+		// The read loop has ended, so the ring holds every byte the program
+		// wrote. Copied: a slice of the snapshot would pin the whole ring.
+		s.core.Locked(func(lc ptysession.LockedSession) {
+			snap := lc.Snapshot()
+			if len(snap) > exitTailBytes {
+				snap = snap[len(snap)-exitTailBytes:]
+			}
+			tail = append([]byte(nil), snap...)
+		})
+	}
+	s.srv.finishSession(s, exitCode, keep, tail)
 	s.notifyClosed(exitCode)
 	// A killed session's scope was already ended by kill, and a shutdown's by
 	// Close.
@@ -200,16 +213,17 @@ func (s *session) notifyClosed(exitCode int) {
 		c.send(protocol.Message{Type: protocol.TypeSessionClosed, Namespace: s.namespace, Session: s.id})
 		c.dropSession(s)
 	}
-	// Raw firehose has no framing to carry an exit code: EOF is the signal.
+	// Raw firehose has no framing to carry an exit code: EOF is the signal,
+	// after the output still queued. Never blocks: it only signals the writer.
 	for _, rc := range raws {
-		rc.shutdown()
+		rc.finish()
 	}
 }
 
 // abandon deregisters a killed session whose read loop has not ended (see
 // ShutdownKillWait). A real onExit that comes later finds nothing left to do.
 func (s *session) abandon() {
-	s.srv.finishSession(s, 0, false)
+	s.srv.finishSession(s, 0, false, nil)
 	s.notifyClosed(0)
 	s.goneOnce.Do(func() { close(s.gone) })
 }
@@ -280,19 +294,20 @@ func (s *session) detach(c *conn) {
 }
 
 // attachRaw registers a raw firehose subscriber and replays the current
-// scrollback to it as a single unframed chunk. Held under the core lock - the
+// scrollback to it as a single unframed chunk. A session that has exited but
+// not yet left the registry gets the replay too, then EOF. Held under the core lock - the
 // same serialisation guarantee attach() relies on. Raw subscribers do not vote
 // on size and do not run the emulator.
 func (s *session) attachRaw(rc *rawConn) {
 	s.core.Locked(func(lc ptysession.LockedSession) {
-		if s.closed {
-			rc.shutdown()
-			return
-		}
-		s.rawSubs[rc] = struct{}{}
 		if snapshot := lc.Snapshot(); len(snapshot) > 0 {
 			rc.enqueue(snapshot)
 		}
+		if s.closed {
+			rc.finish()
+			return
+		}
+		s.rawSubs[rc] = struct{}{}
 	})
 }
 

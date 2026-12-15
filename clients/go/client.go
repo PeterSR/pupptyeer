@@ -19,7 +19,7 @@ import (
 
 // Version is the released version of this client, kept in step with the
 // pupptyeer project release (see PROTOCOL.md / git tags).
-const Version = "0.11.0"
+const Version = "0.12.0"
 
 // DefaultNamespace is the namespace a connection uses when none is given.
 // Session identity is (namespace, id): ids are unique within a namespace but
@@ -342,9 +342,14 @@ func (c *Client) listSessions(m Message) ([]SessionInfo, error) {
 // exited (within the daemon's exit retention window). A plain "session not
 // found" error instead means the session is lost: it never existed, was
 // killed, or the daemon restarted.
+//
+// Output is the last bytes the program wrote (up to 64 KiB, possibly starting
+// mid UTF-8 or escape sequence), empty if it wrote none or the daemon predates
+// the field.
 type ExitedError struct {
 	Session  string
 	ExitCode int
+	Output   []byte
 }
 
 func (e *ExitedError) Error() string {
@@ -391,7 +396,8 @@ func (c *Client) AttachWith(session string, cols, rows int, opts ...AttachOption
 	}
 	reply, err := c.call(m)
 	if err != nil && reply.ExitCode != nil {
-		return &ExitedError{Session: session, ExitCode: *reply.ExitCode}
+		out, _ := DecodeData(reply.Data)
+		return &ExitedError{Session: session, ExitCode: *reply.ExitCode, Output: out}
 	}
 	return err
 }

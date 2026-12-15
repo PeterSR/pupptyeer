@@ -663,10 +663,12 @@ func ctlAttachInteractive(c *client.Client, session string, cfg config) error {
 }
 
 // reportExited turns an attach to an already-exited session into the same
-// "[session exited: code N]" line a live attach prints when the program ends.
+// "[session exited: code N]" line a live attach prints when the program ends,
+// after the output it left behind.
 func reportExited(err error) error {
 	var ex *client.ExitedError
 	if errors.As(err, &ex) {
+		_, _ = os.Stdout.Write(ex.Output)
 		fmt.Fprintf(os.Stderr, "[session exited: code %d]\n", ex.ExitCode)
 		return nil
 	}

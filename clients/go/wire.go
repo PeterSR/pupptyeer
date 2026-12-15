@@ -81,7 +81,7 @@ type Message struct {
 	MaxIdleSeconds int `json:"max_idle_seconds,omitempty"`
 
 	// data-bearing (output / write_pane / capture)
-	Data string `json:"data,omitempty"` // base64 of raw PTY bytes
+	Data string `json:"data,omitempty"` // base64 of raw PTY bytes; on an exited-attach error, the output tail
 	Text string `json:"text,omitempty"` // convenience: raw UTF-8 input for write_pane
 
 	// capture_pane options
