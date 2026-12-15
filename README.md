@@ -142,8 +142,8 @@ program that exits on its own has its exit code kept for an hour: `ctl attach` t
 `[session exited: code N]` after the last output it wrote (up to 64 KiB, kept with the code, so a
 short program's output is not lost), `ctl expect --exit` prints `exit code=N`, and the client
 libraries raise a distinct "exited" error carrying the code and that output. A raw firehose
-connection to such a session gets `EXITED <code>`, the same output, then EOF. A session that is simply not found was killed, reaped,
-or lost to a daemon restart.
+connection to such a session gets `EXITED <code>`, the same output, then EOF. A session that is
+simply not found was killed, reaped, or lost to a daemon restart.
 
 A program a signal killed (including the system's out-of-memory kill) exits with 128 plus the signal
 number, as a shell reports it: 143 for SIGTERM.

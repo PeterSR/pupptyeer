@@ -457,12 +457,9 @@ func (c *Client) AttachRaw(session string, ns ...string) (net.Conn, error) {
 			return nil, fmt.Errorf("raw attach: %s", s)
 		}
 		// The tail is bounded and followed by EOF; the deadline covers a
-		// daemon that stalls.
+		// daemon that stalls, which leaves Output with what arrived.
 		_ = nc.SetReadDeadline(time.Now().Add(rawTailTimeout))
-		out, rerr := io.ReadAll(r)
-		if rerr != nil {
-			return nil, fmt.Errorf("raw attach: reading the exit tail: %w", rerr)
-		}
+		out, _ := io.ReadAll(r)
 		return nil, &ExitedError{Session: session, ExitCode: n, Output: out}
 	}
 	if s != "OK" {

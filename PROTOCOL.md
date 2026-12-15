@@ -116,9 +116,9 @@ writes go straight to PTY input; bytes the PTY emits stream straight back - no b
 framing, no terminal emulation. One session per raw connection (no multiplexing - that is the cost of
 zero framing). A raw client disconnect is a **detach**, not a kill (the session keeps running). When
 the session ends (the child exits, a `kill` or `gc`, a daemon shutdown) the daemon first writes what
-is still queued for the connection, then ends the stream with EOF and closes: EOF is the only
-end-of-stream signal - there is no exit code on this plane, use the NDJSON connection for control
-and metadata (semantics 14 holds: no exit is carried). This is bounded: the daemon gives a client
+is still queued for the connection, then ends the stream with EOF and closes: after `OK`, EOF is
+the only end-of-stream signal and carries no exit code, so use the NDJSON connection for control and
+metadata (semantics 14 holds: no exit is carried). This is bounded: the daemon gives a client
 1 s to take what is queued and to hang up, and closes regardless. A raw client that connects in the
 instant between the child's exit and the session leaving the registry gets the scrollback replay,
 then EOF. A `(namespace, id)` that is not live but whose exit is still kept (semantics 13) gets
@@ -126,8 +126,9 @@ then EOF. A `(namespace, id)` that is not live but whose exit is still kept (sem
 last 64 KiB, semantics 13), then EOF. The distinct status keeps a client that requires `OK` from
 taking the tail plus EOF for a live stream it should redial; such a client fails as for any other
 non-`OK` status. A client that reads the tail is bounded: it is at most 64 KiB, then EOF. The Go
-client's `AttachRaw` returns an `*ExitedError` carrying the code and the tail, like `Attach`. Input written to an exited session's raw connection is discarded. Backpressure matches the NDJSON path: a raw client
-that can't keep up is dropped at once, with nothing after the chunk it missed ever written, never
+client's `AttachRaw` returns an `*ExitedError` carrying the code and the tail, like `Attach`. Input
+written to an exited session's raw connection is discarded. Backpressure matches the NDJSON path: a
+raw client that can't keep up is dropped at once, with nothing after the chunk it missed ever written, never
 stalling the PTY or other clients. A client dropped that way sees a plain EOF, like a session that
 ended; the NDJSON connection tells the two apart, since the session is still live (listed, and
 `attach` does not answer exited).

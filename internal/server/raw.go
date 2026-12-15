@@ -25,7 +25,7 @@ func RawSocketPath(ndjsonSocket string) string { return ndjsonSocket + ".raw" }
 // Handshake (newline-delimited, then pure bytes):
 //
 //	client → "<session-id>\n"
-//	server → "OK\n"            then: raw scrollback replay, then live PTY bytes
+//	server → "OK\n"             then: raw scrollback replay, then live PTY bytes
 //	      or  "EXITED <code>\n" then: the kept output tail, then EOF (exited session)
 //	      or  "ERR <message>\n" then: close
 //
