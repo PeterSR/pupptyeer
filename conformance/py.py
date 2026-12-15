@@ -170,7 +170,8 @@ c.kill(def_id)
 # exited vs lost: an exited program's code is kept for a later attach; a
 # killed session is simply not found.
 ex_id = "exit-" + marker.decode()
-c.new_session(command="sh", args=["-c", "exit 7"], cols=80, rows=24, requested_id=ex_id)
+c.new_session(command="sh", args=["-c", "echo exitout-%s; exit 7" % marker.decode()], cols=80, rows=24,
+                  requested_id=ex_id)
 deadline = time.time() + 2
 while time.time() < deadline and any(s["id"] == ex_id for s in c.list_sessions()):
     time.sleep(0.04)
@@ -180,6 +181,9 @@ try:
 except SessionExited as e:
     if e.exit_code != 7:
         fail("exited session code %d, want 7" % e.exit_code)
+    want_out = b"exitout-" + marker + b"\r\n"
+    if e.output != want_out:
+        fail("exited session output %r, want %r" % (e.output, want_out))
 try:
     c.attach(sid)
     fail("attach to a killed session succeeded")

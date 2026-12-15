@@ -12,14 +12,17 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Version is the released version of this client, kept in step with the
 // pupptyeer project release (see PROTOCOL.md / git tags).
-const Version = "0.11.0"
+const Version = "0.12.0"
 
 // DefaultNamespace is the namespace a connection uses when none is given.
 // Session identity is (namespace, id): ids are unique within a namespace but
@@ -342,9 +345,14 @@ func (c *Client) listSessions(m Message) ([]SessionInfo, error) {
 // exited (within the daemon's exit retention window). A plain "session not
 // found" error instead means the session is lost: it never existed, was
 // killed, or the daemon restarted.
+//
+// Output is the last bytes the program wrote (up to 64 KiB, possibly starting
+// mid UTF-8 or escape sequence), empty if it wrote none or the daemon predates
+// the field.
 type ExitedError struct {
 	Session  string
 	ExitCode int
+	Output   []byte
 }
 
 func (e *ExitedError) Error() string {
@@ -391,7 +399,8 @@ func (c *Client) AttachWith(session string, cols, rows int, opts ...AttachOption
 	}
 	reply, err := c.call(m)
 	if err != nil && reply.ExitCode != nil {
-		return &ExitedError{Session: session, ExitCode: *reply.ExitCode}
+		out, _ := DecodeData(reply.Data)
+		return &ExitedError{Session: session, ExitCode: *reply.ExitCode, Output: out}
 	}
 	return err
 }
@@ -411,6 +420,11 @@ func (c *Client) WritePane(session string, data []byte, ns ...string) error {
 // the PTY for throughput/latency-sensitive consumers. Read raw PTY output from
 // the returned conn; write raw input bytes to it. Closing it detaches (it does
 // NOT kill the session); EOF means the session ended.
+//
+// A session whose program has already exited (and whose exit the daemon still
+// keeps) answers "EXITED <code>" instead of "OK", then its output tail (up to
+// 64 KiB) and EOF. AttachRaw reads that tail and returns a nil conn and
+// *ExitedError, the same error Attach returns, with the code and the tail.
 //
 // This is an optional fast path, deliberately outside the core NDJSON wire
 // protocol and the client parity matrix (see PROTOCOL.md). It carries no
@@ -435,7 +449,20 @@ func (c *Client) AttachRaw(session string, ns ...string) (net.Conn, error) {
 		_ = nc.Close()
 		return nil, err
 	}
-	if s := strings.TrimSpace(status); s != "OK" {
+	s := strings.TrimSpace(status)
+	if code, ok := strings.CutPrefix(s, "EXITED "); ok {
+		defer nc.Close()
+		n, perr := strconv.Atoi(code)
+		if perr != nil {
+			return nil, fmt.Errorf("raw attach: %s", s)
+		}
+		// The tail is bounded and followed by EOF; the deadline covers a
+		// daemon that stalls, which leaves Output with what arrived.
+		_ = nc.SetReadDeadline(time.Now().Add(rawTailTimeout))
+		out, _ := io.ReadAll(r)
+		return nil, &ExitedError{Session: session, ExitCode: n, Output: out}
+	}
+	if s != "OK" {
 		_ = nc.Close()
 		return nil, fmt.Errorf("raw attach: %s", s)
 	}
@@ -443,6 +470,9 @@ func (c *Client) AttachRaw(session string, ns ...string) (net.Conn, error) {
 	// preserved; writes go straight to the socket.
 	return &rawConn{Conn: nc, r: r}, nil
 }
+
+// rawTailTimeout bounds reading the exit tail of an exited session.
+const rawTailTimeout = 5 * time.Second
 
 // rawConn is the net.Conn returned by AttachRaw. It reads through a buffered
 // reader (to keep bytes read past the handshake) and writes to the raw socket.

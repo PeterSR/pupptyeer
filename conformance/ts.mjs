@@ -131,13 +131,14 @@ await c.kill(defId);
 // exited vs lost: an exited program's code is kept for a later attach; a
 // killed session is simply not found.
 const exId = "exit-" + marker;
-await c.newSession({ command: "sh", args: ["-c", "exit 7"], cols: 80, rows: 24, requestedId: exId });
+await c.newSession({ command: "sh", args: ["-c", `echo exitout-${marker}; exit 7`], cols: 80, rows: 24, requestedId: exId });
 deadline = Date.now() + 2000;
 while (Date.now() < deadline && (await c.listSessions()).find((s) => s.id === exId)) await sleep(40);
 let exErr = null;
 try { await c.attach(exId); } catch (e) { exErr = e; }
 if (!(exErr instanceof SessionExitedError)) fail(`attach to an exited session: ${exErr}`);
 if (exErr.exitCode !== 7) fail(`exited session code ${exErr.exitCode}, want 7`);
+if (exErr.output.toString() !== `exitout-${marker}\r\n`) fail(`exited session output ${JSON.stringify(exErr.output.toString())}`);
 let lostErr = null;
 try { await c.attach(id); } catch (e) { lostErr = e; }
 if (!lostErr || lostErr instanceof SessionExitedError || !String(lostErr.message).includes("not found"))

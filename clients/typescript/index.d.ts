@@ -149,9 +149,12 @@ export interface Screen {
  * daemon's exit retention window). A plain "session not found" error instead
  * means the session is lost. */
 export class SessionExitedError extends Error {
-  constructor(session: string, exitCode: number);
+  constructor(session: string, exitCode: number, output?: Buffer);
   readonly session: string;
   readonly exitCode: number;
+  /** The last bytes the program wrote (up to 64 KiB, possibly starting mid
+   * UTF-8 or escape sequence); empty if none. */
+  readonly output: Buffer;
 }
 
 /** Thin client for the pupptyeer daemon (NDJSON over a unix socket). */

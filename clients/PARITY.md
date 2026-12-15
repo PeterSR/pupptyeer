@@ -21,7 +21,7 @@ clients** in the same change.
 | list sessions (all namespaces) | `list_sessions{all}` | `ListAllSessions()` | `listSessions({all:true})` | `list_sessions(all=True)` |
 | attach (stream) | `attach` | `Attach(id,cols,rows)` | `attach(id,{cols,rows})` | `attach(id,cols,rows)` |
 | attach without output | `attach{output:false}` | `AttachWith(id,cols,rows,WithoutOutput())` | `attach(id,{…,output:false})` | `attach(id,…,output=False)` |
-| attach to an exited session | `attach` → `error{exit_code}` | `*ExitedError{ExitCode}` | rejects with `SessionExitedError` (`.exitCode`) | raises `SessionExited` (`.exit_code`) |
+| attach to an exited session (with its output tail, up to 64 KiB) | `attach` → `error{exit_code, data}` | `*ExitedError{ExitCode, Output []byte}` | rejects with `SessionExitedError` (`.exitCode`, `.output` Buffer) | raises `SessionExited` (`.exit_code`, `.output` bytes) |
 | detach | `detach` | `Detach(id)` | `detach(id)` | `detach(id)` |
 | write (raw bytes) | `write_pane` | `WritePane(id,[]byte)` | `writeBytes(id,buf)` | `write_pane(id,bytes)` |
 | write (text) | `write_pane` | `WritePane(id,[]byte(s))` | `writePane(id,text)` | `write_pane(id,str)` |

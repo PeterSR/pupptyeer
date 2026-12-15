@@ -139,9 +139,11 @@ A session that has a `cwd` shows it in `ctl list`.
 
 A session ends when its program exits, on `ctl kill` or `ctl gc`, or when the daemon stops. A
 program that exits on its own has its exit code kept for an hour: `ctl attach` then prints
-`[session exited: code N]`, `ctl expect --exit` prints `exit code=N`, and the client libraries raise
-a distinct "exited" error carrying the code. A session that is simply not found was killed, reaped,
-or lost to a daemon restart.
+`[session exited: code N]` after the last output it wrote (up to 64 KiB, kept with the code, so a
+short program's output is not lost), `ctl expect --exit` prints `exit code=N`, and the client
+libraries raise a distinct "exited" error carrying the code and that output. A raw firehose
+connection to such a session gets `EXITED <code>`, the same output, then EOF. A session that is
+simply not found was killed, reaped, or lost to a daemon restart.
 
 A program a signal killed (including the system's out-of-memory kill) exits with 128 plus the signal
 number, as a shell reports it: 143 for SIGTERM.
@@ -372,6 +374,8 @@ overhead for throughput- or latency-sensitive consumers, leaving the default pro
   one session's PTY (no base64, no JSON, no framing). Reachable from any language, or from
   `socat`/`nc`, with no client library; the Go client wraps it as `AttachRaw`. It is out of band and
   out of the parity matrix (like the MCP tools), so the default socket and protocol are unchanged.
+  When the session ends the daemon writes what is still queued (for at most a second), then ends the
+  stream with EOF.
 
 Combined, the fast path streams raw bytes at parity with a lean binary PTY transport (measured around
 320 MiB/s and a ~30µs echo round-trip on Linux), while the default NDJSON path keeps the rich

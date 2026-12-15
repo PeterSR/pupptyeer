@@ -95,9 +95,14 @@ var ExitedKeep = time.Hour
 // maxExited caps the kept exit codes; the oldest go first past it.
 const maxExited = 1024
 
+// exitTailBytes caps the output kept with an exit code: the last bytes of the
+// session's scrollback. At most maxExited of them are held.
+const exitTailBytes = 64 * 1024
+
 type exitRecord struct {
 	code int
 	at   time.Time
+	tail []byte
 }
 
 // New starts a Server listening on socketPath. The caller owns the
@@ -257,10 +262,10 @@ func waitAll(sessions []*session, d time.Duration) {
 }
 
 // finishSession removes sess from the registry and, when keep is set, keeps
-// its exit code for a later attach, in one step so that a new session
+// its exit code and output tail for a later attach, in one step so that a new session
 // reusing the id cannot slip between the two and have its fresh start undone.
 // Does nothing if the registry no longer maps the id to sess.
-func (s *Server) finishSession(sess *session, code int, keep bool) {
+func (s *Server) finishSession(sess *session, code int, keep bool, tail []byte) {
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -272,13 +277,10 @@ func (s *Server) finishSession(sess *session, code int, keep bool) {
 	if !keep {
 		return
 	}
+	s.pruneExitedLocked(now)
 	var oldest sessKey
 	var oldestAt time.Time
 	for k, rec := range s.exited {
-		if now.Sub(rec.at) > ExitedKeep {
-			delete(s.exited, k)
-			continue
-		}
 		if oldestAt.IsZero() || rec.at.Before(oldestAt) {
 			oldest, oldestAt = k, rec.at
 		}
@@ -286,19 +288,27 @@ func (s *Server) finishSession(sess *session, code int, keep bool) {
 	if len(s.exited) >= maxExited {
 		delete(s.exited, oldest)
 	}
-	s.exited[key] = exitRecord{code: code, at: now}
+	s.exited[key] = exitRecord{code: code, at: now, tail: tail}
 }
 
-// keptExit returns the kept exit code of a session. It is not consumed: every
-// client that attaches within ExitedKeep hears it.
-func (s *Server) keptExit(ns, id string) (int, bool) {
+// pruneExitedLocked drops the kept exits past ExitedKeep, tails included.
+func (s *Server) pruneExitedLocked(now time.Time) {
+	for k, rec := range s.exited {
+		if now.Sub(rec.at) > ExitedKeep {
+			delete(s.exited, k)
+		}
+	}
+}
+
+// keptExit returns the kept exit of a session. It is not consumed: every
+// client that attaches within ExitedKeep hears it. The tail is shared and
+// read-only.
+func (s *Server) keptExit(ns, id string) (exitRecord, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneExitedLocked(time.Now())
 	rec, ok := s.exited[sessKey{nsOf(ns), id}]
-	if !ok || time.Since(rec.at) > ExitedKeep {
-		return 0, false
-	}
-	return rec.code, true
+	return rec, ok
 }
 
 // addSession registers sess and returns the session now mapped to its id. If a
@@ -579,12 +589,15 @@ func (c *conn) handleAttach(m protocol.Message) {
 		return
 	}
 	// Not registered, or exited between the lookup and the attach.
-	if code, ok := c.srv.keptExit(m.Namespace, m.Session); ok {
+	if rec, ok := c.srv.keptExit(m.Namespace, m.Session); ok {
 		// An error carrying the code, so a client that predates it fails
-		// instead of waiting for an attached that never comes.
+		// instead of waiting for an attached that never comes. The tail rides
+		// along as data; an older client ignores it.
+		code := rec.code
 		c.send(protocol.Message{
 			Type: protocol.TypeError, ID: m.ID, Namespace: nsOf(m.Namespace), Session: m.Session,
 			Message: fmt.Sprintf("session exited with code %d", code), ExitCode: &code,
+			Data: protocol.EncodeData(rec.tail),
 		})
 		return
 	}
