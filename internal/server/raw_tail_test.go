@@ -170,20 +170,43 @@ func TestRawSmallChunksFitTheByteBudget(t *testing.T) {
 	sc, _ := unixPair(t)
 	rc := newRawConn(sc)
 	t.Cleanup(rc.shutdown)
-	for i := 0; i < rawQueueBytes/16; i++ {
-		rc.enqueue(make([]byte, 16))
+	chunk := make([]byte, 16)
+	fit := rawQueueBytes / rawCost(chunk)
+	for i := 0; i < fit; i++ {
+		rc.enqueue(chunk)
 	}
 	select {
 	case <-rc.done:
 		t.Fatal("dropped with the byte budget not yet used")
 	default:
 	}
-	rc.enqueue([]byte{0})
+	rc.enqueue(chunk)
 	select {
 	case <-rc.done:
 	default:
 		t.Fatal("not dropped once the budget was exceeded")
 	}
+}
+
+// Per-chunk overhead bounds the chunk count: a stalled reader of a program
+// writing a byte at a time is dropped long before millions of chunks pile up.
+func TestRawOneByteChunksAreBoundedByCount(t *testing.T) {
+	sc, _ := unixPair(t)
+	rc := newRawConn(sc)
+	t.Cleanup(rc.shutdown)
+	n := 0
+	for ; n < rawQueueBytes; n++ {
+		select {
+		case <-rc.done:
+			if max := rawQueueBytes/rawChunkOverhead + 1; n > max {
+				t.Fatalf("dropped after %d one-byte chunks, want at most %d", n, max)
+			}
+			return
+		default:
+		}
+		rc.enqueue([]byte{0})
+	}
+	t.Fatal("never dropped")
 }
 
 // A reader that keeps up with a program writing large bursts is never dropped.
@@ -209,6 +232,7 @@ func TestRawTightReaderSurvivesLargeBursts(t *testing.T) {
 // Output that is queued while the reader lags, but fits the byte budget, is
 // all delivered: 6 MiB is far past 64 chunks of 32 KiB, well under 8 MiB.
 func TestRawLaggingReaderWithinBudgetKept(t *testing.T) {
+	shortDrain(t, 10*time.Second) // the 6 MiB is read after the exit, within the drain bound
 	srv, sock, c := rawTestServer(t)
 	const total = 6 << 20
 	id, err := c.NewSession("sh", []string{"-c",

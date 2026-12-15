@@ -41,6 +41,13 @@ func RawSocketPath(ndjsonSocket string) string { return ndjsonSocket + ".raw" }
 // when the program writes bursts faster than one drain pass.
 const rawQueueBytes = 8 << 20
 
+// rawChunkOverhead is charged per queued chunk on top of its bytes, for the
+// slice header and allocation each one costs, so a program writing a byte at
+// a time cannot queue millions of chunks inside the budget.
+const rawChunkOverhead = 64
+
+func rawCost(b []byte) int { return len(b) + rawChunkOverhead }
+
 // rawDrainTimeout bounds how long a finishing raw connection may spend
 // delivering what was queued, and then waiting for the client to hang up. A
 // var so tests can shorten it.
@@ -87,13 +94,13 @@ func (rc *rawConn) enqueue(b []byte) {
 	default:
 	}
 	rc.mu.Lock()
-	if rc.queued+len(b) > rawQueueBytes {
+	if rc.queued+rawCost(b) > rawQueueBytes {
 		rc.mu.Unlock()
 		rc.shutdown()
 		return
 	}
 	rc.q = append(rc.q, b)
-	rc.queued += len(b)
+	rc.queued += rawCost(b)
 	rc.mu.Unlock()
 	select {
 	case rc.wake <- struct{}{}:
@@ -117,10 +124,10 @@ func (rc *rawConn) next() ([]byte, bool) {
 	return b, true
 }
 
-// wrote releases a written chunk's bytes from the budget.
-func (rc *rawConn) wrote(n int) {
+// wrote releases a written chunk's cost from the budget.
+func (rc *rawConn) wrote(b []byte) {
 	rc.mu.Lock()
-	rc.queued -= n
+	rc.queued -= rawCost(b)
 	rc.mu.Unlock()
 }
 
@@ -136,7 +143,7 @@ func (rc *rawConn) writeLoop() {
 				rc.shutdown()
 				return
 			}
-			rc.wrote(len(b))
+			rc.wrote(b)
 			continue
 		}
 		select {
@@ -170,7 +177,7 @@ func (rc *rawConn) drain() {
 			rc.shutdown()
 			return
 		}
-		rc.wrote(len(b))
+		rc.wrote(b)
 	}
 	cw, ok := rc.nc.(interface{ CloseWrite() error })
 	if !ok {

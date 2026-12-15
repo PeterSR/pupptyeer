@@ -22,7 +22,7 @@ base64-encoded in the `data` field (so newlines/control bytes never break framin
 | capture settle default timeout | 5 s |
 | exit retention | 1 h, at most 1024 sessions (oldest dropped first) |
 | exit output tail | 64 KiB |
-| raw subscriber queue | 8 MiB of unwritten output |
+| raw subscriber queue | 8 MiB of unwritten output, each chunk charged 64 bytes extra |
 | shutdown grace (SIGHUP to SIGKILL) | 5 s |
 | shutdown wait for a create under way (also the budget for placing one new session in a scope) | 2 s |
 | shutdown scope kill (all scopes together) | 2 s |
